@@ -1,0 +1,32 @@
+# Quando pubblichi una versione (un tag tipo v0.3.0), GitHub compila l'app
+# e mette Claude-Sessions.zip nella pagina Release.
+name: Release
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compila
+        run: |
+          V="${GITHUB_REF_NAME#v}"
+          [[ "$GITHUB_REF_TYPE" == "tag" ]] || V="0.0.0-dev"
+          VERSION="$V" BUILD="${GITHUB_RUN_NUMBER}" ./build.sh
+      - name: Pubblica la release
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" dist/Claude-Sessions.zip --title "Claude Sessions $GITHUB_REF_NAME" --generate-notes
+      - name: Conserva lo zip (prove manuali)
+        if: github.ref_type != 'tag'
+        uses: actions/upload-artifact@v4
+        with:
+          name: Claude-Sessions
+          path: dist/Claude-Sessions.zip
