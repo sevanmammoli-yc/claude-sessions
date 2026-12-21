@@ -8,7 +8,7 @@ cd "$(dirname "$0")"
 NAME="Claude Sessions"
 APP="build/$NAME.app"
 FLAGS=(-O -swift-version 5)
-VERSION="${VERSION:-0.3.1}"
+VERSION="${VERSION:-0.4.0}"
 BUILD="${BUILD:-$(date +%Y%m%d%H%M)}"
 
 rm -rf "$APP" && mkdir -p build dist "$APP/Contents/MacOS" "$APP/Contents/Resources"
