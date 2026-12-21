@@ -15,7 +15,7 @@ Quando una sessione finisce, va in errore o ti aspetta, la sfera fa un piccolo s
 
 Quando non c'è nessuna sessione la sfera resta lì, spenta. Passandoci sopra puoi aprire una nuova sessione o riprendere l'ultima. Se la clicchi, si sveglia per un attimo.
 
-Puoi trascinarla dove vuoi. Mentre la sposti compaiono dei segnaposto agli angoli dello schermo e al centro del bordo in alto e in basso: se la lasci vicino a uno, ci scivola dentro.
+Puoi trascinarla dove vuoi. Mentre la sposti compaiono dei segnaposto agli angoli dello schermo e al centro del bordo in alto e in basso. Se la lanci verso uno, o la lasci dentro il suo cerchio, ci scivola dentro; se la muovi piano, resta esattamente dove la posi.
 
 ## Scaricala
 

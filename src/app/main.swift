@@ -1522,6 +1522,7 @@ final class Controller: NSObject {
     private var dragOffset = NSPoint.zero   // centro del pallino rispetto all'origine della finestra
     private var snappedTo: Int?
     private let guide = SnapGuide()
+    private var trail: [(t: TimeInterval, p: NSPoint)] = []   // ultimi punti del trascinamento, per la velocità
     private var glide: Timer?
     private var updater: Updater?
     private let forceExpanded = ProcessInfo.processInfo.environment["CS_FORCE_EXPANDED"] == "1"
@@ -1605,6 +1606,7 @@ final class Controller: NSObject {
         ui.summoned = false
         ui.expanded = false
         snappedTo = nil
+        trail = []
         glide?.invalidate(); glide = nil
         let r = contentRect(), f = panel.frame
         dragOffset = NSPoint(x: r.midX - f.minX, y: r.midY - f.minY)
@@ -1619,27 +1621,45 @@ final class Controller: NSObject {
                 NSPoint(x: left, y: bottom), NSPoint(x: vf.midX, y: top), NSPoint(x: vf.midX, y: bottom)]
     }
 
+    /// Velocità del trascinamento negli ultimi 0,1 s (zero se ti sei fermato).
+    private func velocity(_ now: TimeInterval) -> CGVector {
+        trail.removeAll { now - $0.t > 0.1 }
+        guard let a = trail.first, let b = trail.last, b.t - a.t > 0.012, now - b.t < 0.06 else { return .zero }
+        return CGVector(dx: (b.p.x - a.p.x) / (b.t - a.t), dy: (b.p.y - a.p.y) / (b.t - a.t))
+    }
+
+    /// Dove andrebbe la sfera se la lasciassi adesso.
+    /// - dentro il cerchio del segnaposto: lì, anche se ti muovi piano
+    /// - gesto veloce: guardo dove sta andando (come un lancio) e, se punta a un segnaposto, va lì
+    /// - piano e fuori dal cerchio: resta dove la lasci, così la puoi posare vicino senza attaccarla
+    private func target(_ c: NSPoint, _ v: CGVector, _ pts: [NSPoint]) -> Int? {
+        func nearest(_ q: NSPoint) -> (Int, CGFloat) {
+            let b = pts.enumerated().min { hypot($0.1.x - q.x, $0.1.y - q.y) < hypot($1.1.x - q.x, $1.1.y - q.y) }!
+            return (b.0, hypot(b.1.x - q.x, b.1.y - q.y))
+        }
+        let here = nearest(c)
+        if here.1 < L.dot * 0.5 { return here.0 }
+        guard hypot(v.dx, v.dy) > 380 else { return nil }
+        let thrown = nearest(NSPoint(x: c.x + v.dx * 0.18, y: c.y + v.dy * 0.18))
+        return thrown.1 < 90 ? thrown.0 : nil
+    }
+
     /// Punti d'appoggio: i 4 angoli e il centro del bordo in alto e in basso, mostrati come
-    /// segnaposto mentre trascini. Vicino a uno, la sfera ne sente appena l'attrazione e il
-    /// segnaposto si accende; lasciandola lì, ci scivola dentro. Altrove resta dove la lasci.
+    /// segnaposto mentre trascini. Si accende quello dove finirà la sfera se la lasci ora;
+    /// la sfera segue sempre il mouse, senza calamite, e al rilascio ci scivola dentro.
     private func snap(_ origin: NSPoint) -> NSPoint {
         let c = NSPoint(x: origin.x + dragOffset.x, y: origin.y + dragOffset.y)
+        let now = ProcessInfo.processInfo.systemUptime
+        trail.append((now, c))
         guard let screen = NSScreen.screens.first(where: { $0.frame.contains(c) }) ?? NSScreen.main else { return origin }
         let pts = anchors(screen.visibleFrame)
-        let best = pts.enumerated().min { hypot($0.1.x - c.x, $0.1.y - c.y) < hypot($1.1.x - c.x, $1.1.y - c.y) }!
-        let d = hypot(best.1.x - c.x, best.1.y - c.y)
-        let reach: CGFloat = 90
-        let near = d < reach ? best.0 : nil
-        if near != snappedTo {
-            snappedTo = near
-            if near != nil { NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now) }
+        let next = target(c, velocity(now), pts)
+        if next != snappedTo {
+            snappedTo = next
+            if next != nil { NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now) }
         }
-        guide.show(on: screen, anchors: pts, active: near, below: panel)
-        guard near != nil else { return origin }
-        // Attrazione morbida: più sei vicino, più ti tira, ma senza strappi.
-        let k = 1 - d / reach
-        let pull = 0.35 * k * k
-        return NSPoint(x: origin.x + (best.1.x - c.x) * pull, y: origin.y + (best.1.y - c.y) * pull)
+        guide.show(on: screen, anchors: pts, active: next, below: panel)
+        return origin
     }
 
     /// Fa scivolare la finestra fino a un punto, rallentando alla fine.
@@ -1693,8 +1713,11 @@ final class Controller: NSObject {
         guide.hide()
         let r = contentRect()
         let c = NSPoint(x: r.midX, y: r.midY)
-        if snappedTo != nil, let screen = NSScreen.screens.first(where: { $0.frame.contains(c) }) ?? NSScreen.main {
-            let a = anchors(screen.visibleFrame)[snappedTo!]
+        let screen = NSScreen.screens.first(where: { $0.frame.contains(c) }) ?? NSScreen.main
+        // Decido al rilascio: se ti eri fermato conta solo se sei dentro il cerchio.
+        if let screen { snappedTo = target(c, velocity(ProcessInfo.processInfo.systemUptime), anchors(screen.visibleFrame)) }
+        if let i = snappedTo, let screen {
+            let a = anchors(screen.visibleFrame)[i]
             slide(to: NSPoint(x: a.x - dragOffset.x, y: a.y - dragOffset.y)) { [weak self] in
                 self?.dragging = false
                 self?.snapAfterDrag()
