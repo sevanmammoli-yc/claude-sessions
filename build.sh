@@ -8,7 +8,7 @@ cd "$(dirname "$0")"
 NAME="Claude Sessions"
 APP="build/$NAME.app"
 FLAGS=(-O -swift-version 5)
-VERSION="${VERSION:-0.2.0}"
+VERSION="${VERSION:-0.3.0}"
 BUILD="${BUILD:-$(date +%Y%m%d%H%M)}"
 
 rm -rf "$APP" && mkdir -p build dist "$APP/Contents/MacOS" "$APP/Contents/Resources"
@@ -19,6 +19,7 @@ for arch in arm64 x86_64; do
 done
 lipo -create build/ClaudeSessions-arm64 build/ClaudeSessions-x86_64 -output "$APP/Contents/MacOS/ClaudeSessions"
 lipo -create build/cs-hook-arm64        build/cs-hook-x86_64        -output "$APP/Contents/MacOS/cs-hook"
+rm -f build/ClaudeSessions-* build/cs-hook-*   # gli intermedi senza icona confondono la ricerca del Finder
 cp assets/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
 
 cat > "$APP/Contents/Info.plist" <<PLIST
@@ -56,6 +57,7 @@ if [ -z "${CI:-}" ]; then
   rm -rf "$HOME/Applications/$NAME.app"
   ditto "$APP" "$HOME/Applications/$NAME.app"
   touch "$HOME/Applications/$NAME.app"   # così il Finder ricarica l'icona
+  /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$HOME/Applications/$NAME.app" || true
   open "$HOME/Applications/$NAME.app"
   echo "Installata in ~/Applications/$NAME.app"
 fi

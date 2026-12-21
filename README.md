@@ -9,7 +9,13 @@ Una piccola sfera sempre in primo piano sul Mac che ti dice come stanno le tue s
 - **verde**: ha finito
 - **rossa**: si è fermata per un errore
 
-Passa il mouse sulla sfera per vedere la lista delle sessioni; cliccane una per tornarci.
+Passa il mouse sulla sfera per vedere la lista delle sessioni, con il conteggio per stato; cliccane una per aprire proprio quella sessione nell'app Claude. Il numero verde sulla sfera dice quante sessioni hanno finito.
+
+Quando una sessione finisce, va in errore o ti aspetta, la sfera fa un piccolo salto e manda delle onde nel colore dello stato; nella lista la riga si accende. L'errore si nota di più: un'onda in più e un piccolo tremolio.
+
+Quando non c'è nessuna sessione la sfera resta lì, spenta. Passandoci sopra puoi aprire una nuova sessione o riprendere l'ultima. Se la clicchi, si sveglia per un attimo.
+
+Puoi trascinarla dove vuoi. Vicino agli angoli dello schermo e al centro del bordo in alto o in basso si aggancia da sola.
 
 ## Scaricala
 
@@ -48,7 +54,9 @@ Per scollegarla: clic destro sulla sfera → togli la spunta a **Collegata a Cla
 
 ## Aggiornare
 
-Scarica di nuovo lo zip e sostituisci l'app in Applicazioni.
+Dalla versione 0.3 l'app si aggiorna da sola. Ogni 6 ore guarda se su GitHub c'è una versione nuova; se c'è, la scarica e, appena non stai usando la sfera, si sostituisce e si riapre dov'era.
+
+Se hai la 0.2 o una versione precedente, scarica lo zip una volta a mano e sostituisci l'app in Applicazioni: da lì in poi ci pensa lei.
 
 ## Per chi sviluppa
 

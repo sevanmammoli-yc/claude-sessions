@@ -45,12 +45,45 @@ struct Session: Identifiable, Equatable {
     var detail: String?
     var entry: String
     var term: String?
+    var host: String?          // id della sessione nell'app Claude (local_…)
     var file: URL
+}
+
+/// Una sessione che ha appena cambiato stato verso qualcosa che ti riguarda.
+struct Change: Equatable {
+    let id: String
+    let state: SState
+    let title: String
+    let at: Date
+}
+
+extension SState {
+    /// Quanto conta un cambio di stato: l'errore prima di tutto.
+    var urgency: Int {
+        switch self { case .error: 0; case .waiting: 1; case .done: 2; case .working: 3 }
+    }
+    var headline: String {
+        switch self {
+        case .done: "Finita"
+        case .error: "Errore"
+        case .waiting: "Ti aspetta"
+        case .working: "Al lavoro"
+        }
+    }
+    var symbol: String {
+        switch self {
+        case .done: "checkmark"
+        case .error: "exclamationmark"
+        case .waiting: "hand.raised.fill"
+        case .working: "sparkle"
+        }
+    }
 }
 
 final class Store: ObservableObject {
     @Published var sessions: [Session] = []
-    @Published var readyAt: Date?          // ultima volta che una task è diventata pronta
+    @Published var change: Change?         // ultimo cambio di stato importante
+    private var loadedOnce = false
     let dir: URL
     private var titleCache: [String: (Date, String?)] = [:]
     private var metaCache: [String: (Date, [String: Any])] = [:]
@@ -126,17 +159,25 @@ final class Store: ObservableObject {
                 id: id, state: st, title: title, project: project,
                 since: Date(timeIntervalSince1970: stateSince),
                 detail: o["detail"] as? String, entry: o["entry"] as? String ?? "cli",
-                term: o["term"] as? String, file: f))
+                term: o["term"] as? String, host: o["host"] as? String, file: f))
         }
         out.sort { a, b in
             a.state.rank != b.state.rank ? a.state.rank < b.state.rank : a.since > b.since
         }
-        let before = Dictionary(uniqueKeysWithValues: sessions.map { ($0.id, $0.state) })
-        let justDone = out.contains { s in
-            s.state == .done && (before[s.id].map { $0 != .done }
-                ?? (!sessions.isEmpty && now.timeIntervalSince(s.since) < 8))
+        // Cambi di stato da segnalare: finita, errore, ti aspetta.
+        var before: [String: SState] = [:]
+        for s in sessions { before[s.id] = s.state }
+        if loadedOnce {
+            let fresh = out.filter { s in
+                guard s.state != .working else { return false }
+                if let prev = before[s.id] { return prev != s.state }
+                return now.timeIntervalSince(s.since) < 8
+            }
+            if let top = fresh.min(by: { $0.state.urgency < $1.state.urgency }) {
+                change = Change(id: top.id, state: top.state, title: top.title, at: now)
+            }
         }
-        if justDone { readyAt = now }
+        loadedOnce = true
         if out != sessions { sessions = out }
     }
 
@@ -261,29 +302,82 @@ final class UIState: ObservableObject {
     @Published var expanded = false
     @Published var leading = false
     @Published var top = true
-    @Published var summoned = false   // aperta a mano: visibile anche senza sessioni
+    @Published var summoned = false   // aperta a mano
+    @Published var poke: Date?        // ultimo clic sulla sfera, per gioco
+    @Published var boops = UserDefaults.standard.integer(forKey: "boops")   // quante volte l'hai svegliata
+    @Published var quip = Int.random(in: 0..<Quips.all.count)
+    /// Il colore con cui la sfera spenta si sveglia: cambia a ogni clic.
+    var wake: SState { [SState.working, .done, .waiting, .error][boops % 4] }
+}
+
+/// Le frasi del pannello vuoto: una diversa ogni volta che lo apri.
+enum Quips {
+    static let all = [
+        "Tutto tace. Sospetto.",
+        "Nessuna sessione. Claude medita, o aspetta te.",
+        "Zero task. Ora il collo di bottiglia sei tu.",
+        "La sfera dorme. Puoi svegliarla, se vuoi.",
+        "Inbox zero, versione Claude.",
+        "Qui non succede niente. Ancora.",
+        "Hai finito tutto? Sospetto anche questo.",
+        "Pronta quando lo sei tu.",
+        "Silenzio operoso. Senza operosità.",
+    ]
+    /// Cosa dire del giochino, in base a quante volte l'hai svegliata.
+    static func boops(_ n: Int) -> String {
+        switch n {
+        case 0: "Clicca la sfera: si sveglia."
+        case 1: "Svegliata 1 volta."
+        case 2..<10: "Svegliata \(n) volte."
+        case 10..<25: "Svegliata \(n) volte. Le piace."
+        case 25..<50: "Svegliata \(n) volte. Adesso è sveglia davvero."
+        case 50..<100: "Svegliata \(n) volte. Dovresti lavorare."
+        default: "Svegliata \(n) volte. Leggenda."
+        }
+    }
 }
 
 // MARK: - Misure
 
 enum L {
-    static let margin: CGFloat = 16          // spazio nella finestra per l'ombra
+    static let margin: CGFloat = 28          // spazio nella finestra per ombra e onde
     static let dot: CGFloat = 45             // il pallino chiuso
-    static let core: CGFloat = 24            // la sfera ferma al centro
-    static let panelW: CGFloat = 272
+    static let core: CGFloat = 26            // la sfera al centro
+    static let panelW: CGFloat = 284
     static let pad: CGFloat = 7
+    /// Angoli concentrici: pannello = raggio del pallino + margine; riga = pannello − margine.
+    static var corner: CGFloat { dot / 2 + pad }
+    static var rowCorner: CGFloat { corner - pad }
     static var headerH: CGFloat { dot + 2 * pad }
     static let maxRows = 10
-    static func rowH(_ s: Session) -> CGFloat { s.detail == nil ? 36 : 48 }
+    static func rowH(_ s: Session) -> CGFloat { s.detail == nil ? 46 : 56 }
+    static let emptyH: CGFloat = 108
     static func panelH(_ ss: [Session]) -> CGFloat {
-        headerH + ss.prefix(maxRows).reduce(0) { $0 + rowH($1) } + 6
+        ss.isEmpty ? headerH + emptyH + pad : headerH + ss.prefix(maxRows).reduce(0) { $0 + rowH($1) } + pad
     }
     static var windowSize: CGSize {
-        CGSize(width: panelW + 2 * margin, height: headerH + CGFloat(maxRows) * 48 + 6 + 2 * margin)
+        CGSize(width: panelW + 2 * margin, height: headerH + CGFloat(maxRows) * 56 + pad + 2 * margin)
     }
 }
 
-// MARK: - Sfera: bordo netto, colore che vive dentro, posizione ferma
+extension SState {
+    /// Lo spettro dell'anello quando lavora: blu, viola, rosa, ciano.
+    static let spectrum: [Color] = [
+        Color(red: 0.36, green: 0.55, blue: 1.00),
+        Color(red: 0.62, green: 0.40, blue: 1.00),
+        Color(red: 1.00, green: 0.48, blue: 0.86),
+        Color(red: 0.36, green: 0.88, blue: 1.00),
+        Color(red: 0.36, green: 0.55, blue: 1.00),
+    ]
+    var ringColors: [Color] {
+        switch self {
+        case .working: SState.spectrum
+        default: [palette.light, palette.glint, palette.light, palette.deep, palette.light]
+        }
+    }
+}
+
+// MARK: - Sfera: una biglia di vetro con la luce che vive dentro
 
 /// Il carattere di ogni sessione: ricavato dal suo id, sempre lo stesso.
 struct Soul {
@@ -295,6 +389,7 @@ struct Soul {
     init(_ id: String) {
         var h: UInt64 = 1469598103934665603
         for b in id.utf8 { h = (h ^ UInt64(b)) &* 1099511628211 }
+        h ^= h >> 33; h = h &* 0xff51afd7ed558ccd; h ^= h >> 33   // id simili, caratteri diversi
         func f(_ k: UInt64) -> Double { Double((h >> k) & 0xFFFF) / 65535 }
         hue = (f(0) - 0.5) * 44
         phase = f(16) * 6.283
@@ -304,171 +399,416 @@ struct Soul {
     }
 }
 
+extension SState {
+    /// Opale: corpo lattiginoso, base profonda e riflessi di colore che giocano dentro.
+    var opal: (milk: Color, base: Color, fire: [Color]) {
+        switch self {
+        case .working:
+            (Color(red: 0.84, green: 0.87, blue: 1.00), Color(red: 0.30, green: 0.33, blue: 0.82),
+             [Color(red: 0.42, green: 0.90, blue: 1.00), Color(red: 0.72, green: 0.55, blue: 1.00),
+              Color(red: 1.00, green: 0.56, blue: 0.86), Color(red: 0.36, green: 0.56, blue: 1.00),
+              Color(red: 0.52, green: 1.00, blue: 0.86)])
+        case .waiting:
+            (Color(red: 1.00, green: 0.92, blue: 0.78), Color(red: 0.82, green: 0.42, blue: 0.12),
+             [Color(red: 1.00, green: 0.80, blue: 0.30), Color(red: 1.00, green: 0.55, blue: 0.22),
+              Color(red: 1.00, green: 0.52, blue: 0.58), Color(red: 1.00, green: 0.95, blue: 0.52),
+              Color(red: 0.95, green: 0.38, blue: 0.26)])
+        case .done:
+            (Color(red: 0.84, green: 1.00, blue: 0.94), Color(red: 0.08, green: 0.52, blue: 0.48),
+             [Color(red: 0.40, green: 1.00, blue: 0.75), Color(red: 0.42, green: 0.88, blue: 1.00),
+              Color(red: 0.80, green: 1.00, blue: 0.52), Color(red: 0.20, green: 0.80, blue: 0.70),
+              Color(red: 0.72, green: 0.72, blue: 1.00)])
+        case .error:
+            (Color(red: 1.00, green: 0.84, blue: 0.87), Color(red: 0.68, green: 0.08, blue: 0.22),
+             [Color(red: 1.00, green: 0.30, blue: 0.36), Color(red: 1.00, green: 0.36, blue: 0.76),
+              Color(red: 1.00, green: 0.52, blue: 0.30), Color(red: 1.00, green: 0.62, blue: 0.72),
+              Color(red: 0.72, green: 0.36, blue: 1.00)])
+        }
+    }
+}
+
+/// Il carattere di ogni stato: come si muove la luce dentro la sfera.
+/// - al lavoro: il colore gira, gli strati interni più veloci di quelli esterni
+/// - ti aspetta: respira, si gonfia e si accende insieme
+/// - finita: deriva calma, ogni tanto un riflesso le passa sopra
+/// - errore: batte come un cuore agitato, con un sussulto a ogni colpo
+/// - nessuna sessione (nil): dorme, quasi ferma
+/// Un clic (poke, secondi da quando l'hai cliccata) fa un mulinello e la accende.
+struct Anima {
+    var rot = 0.0          // rotazione del campo di colore (radianti)
+    var drift = 0.3        // quanto vagano le macchie
+    var scale: CGFloat = 1 // raggio
+    var beat = 0.0         // 0…1: battito o respiro, accende colori e alone
+    var spread: CGFloat = 1 // quanto le macchie si allontanano dal centro
+    var tempo = 1.0        // velocità delle scintille
+    var sweep = -9.0       // posizione del riflesso che passa (solo finita)
+
+    init(_ s: SState?, t: Double, spin: Double, poke: Double = 99) {
+        switch s {
+        case nil:
+            rot = t * 0.07 * spin; drift = 0.12; tempo = 0.3
+        case .working?:
+            rot = t * 0.95 * spin; drift = 0.55; tempo = 1.0
+        case .waiting?:
+            let b = pow(sin(t * 1.7), 2)
+            rot = t * 0.18 * spin; drift = 0.25; tempo = 0.75
+            beat = b; scale = 0.9 + 0.1 * CGFloat(b); spread = 0.78 + 0.4 * CGFloat(b)
+        case .done?:
+            rot = t * 0.14 * spin; drift = 0.22; tempo = 0.5
+            let u = (t / 5.5).truncatingRemainder(dividingBy: 1)
+            sweep = u < 0.3 ? -1.5 + 3.0 * u / 0.3 : -9
+        case .error?:
+            let p = (t / 1.15).truncatingRemainder(dividingBy: 1)
+            let g = { (c: Double, w: Double) -> Double in exp(-pow((p - c) / w, 2)) }
+            let b = min(1, g(0.04, 0.05) + 0.65 * g(0.24, 0.05))
+            rot = t * 0.4 * spin + 0.35 * sin(t * 2.3) * b
+            drift = 0.5; tempo = 1.25
+            beat = b; scale = 0.93 + 0.07 * CGFloat(b); spread = 0.9 + 0.35 * CGFloat(b)
+        }
+        if poke >= 0 && poke < 3 {
+            rot += 16 * poke * exp(-4 * poke) * spin      // mulinello che torna a posto
+            let k = exp(-3 * poke)
+            beat = max(beat, k); spread = max(spread, 1 + 0.3 * CGFloat(k)); tempo += 2 * k
+        }
+    }
+}
+
+extension SState {
+    /// La sfera spenta: pietra di latte grigio-lilla, colori smorzati.
+    static let idleOpal: (milk: Color, base: Color, fire: [Color]) =
+        (Color(red: 0.80, green: 0.80, blue: 0.86), Color(red: 0.24, green: 0.24, blue: 0.31),
+         [Color(red: 0.58, green: 0.60, blue: 0.74), Color(red: 0.68, green: 0.60, blue: 0.76),
+          Color(red: 0.60, green: 0.70, blue: 0.76), Color(red: 0.52, green: 0.55, blue: 0.68),
+          Color(red: 0.70, green: 0.70, blue: 0.80)])
+}
+
+private func hash01(_ a: Double) -> Double {
+    let s = sin(a * 12.9898 + 78.233) * 43758.5453
+    return s - floor(s)
+}
+
+/// La sfera è un opale: lattiginosa, traslucida, coi colori che si muovono dentro e
+/// lampi di luce di forza diversa. Niente riflessi lucidi da plastica.
 struct Sphere: View {
-    var state: SState
+    var state: SState?        // nil: nessuna sessione, la sfera dorme
     var seed: String = ""
     var at: Double? = nil     // solo per le anteprime: istante fisso
+    var poke: Date? = nil     // quando l'hai cliccata
+    var wake: SState = .working   // il colore con cui si sveglia, se dorme
     var body: some View {
         let soul = Soul(seed)
         TimelineView(.animation) { tl in
-            let t = (at ?? tl.date.timeIntervalSinceReferenceDate) + soul.phase * 3
+            let now = at ?? tl.date.timeIntervalSinceReferenceDate
+            let pk = poke.map { tl.date.timeIntervalSince($0) } ?? 99
             Canvas { ctx, size in
-                let p = state.palette
-                var r = min(size.width, size.height) / 2
-                if state == .waiting { r *= 0.88 + 0.12 * pow(sin(t * 2.4), 2) }   // respira, non si sposta
-                let c = CGPoint(x: size.width / 2, y: size.height / 2)
-                let disc = Path(ellipseIn: CGRect(x: c.x - r, y: c.y - r, width: 2 * r, height: 2 * r))
-                ctx.clip(to: disc)
-                ctx.fill(disc, with: .color(p.deep))
-
-                var la = 1.0   // intensità della luce
-                switch state {
-                case .error:
-                    let k = floor(t * 9); let s = sin(k * 12.9898) * 43758.5453
-                    la = (s - floor(s)) > 0.2 ? 1 : 0.3
-                case .waiting: la = 0.75 + 0.25 * sin(t * 2.4 - 0.6)
-                case .done: la = 0.85 + 0.15 * sin(t * 0.8)
-                case .working: la = 0.9 + 0.1 * sin(t * 5.2)
-                }
-                func glow(_ at: CGPoint, _ rad: CGFloat, _ col: Color) {
-                    ctx.fill(disc, with: .radialGradient(Gradient(colors: [col, col.opacity(0)]),
-                                                         center: at, startRadius: 0, endRadius: rad))
-                }
-                func orbit(_ a: Double, _ d: CGFloat) -> CGPoint {
-                    CGPoint(x: c.x + CGFloat(cos(a)) * r * d, y: c.y + CGFloat(sin(a)) * r * d)
-                }
-
-                ctx.drawLayer { g in
-                    g.blendMode = .screen
-                    let ctx2 = g
-                    func glow2(_ at: CGPoint, _ rad: CGFloat, _ col: Color) {
-                        ctx2.fill(disc, with: .radialGradient(Gradient(colors: [col, col.opacity(0)]),
-                                                              center: at, startRadius: 0, endRadius: rad))
-                    }
-                    switch state {
-                    case .working:
-                        // Corrente che gira: una fascia di luce ruota come un pianeta,
-                        // e le correnti (2-4, diverse per ogni sessione) orbitano a velocità diverse.
-                        let rot = t * 2.6 * soul.spin
-                        for j in 0..<4 {   // cometa: luce che corre lungo il bordo con la scia
-                            let k = CGFloat(j)
-                            glow2(orbit(rot - soul.spin * Double(j) * 0.38, 0.6), r * (0.62 - 0.08 * k),
-                                  (j == 0 ? Color.white : p.light).opacity(la * (0.75 - 0.15 * Double(j))))
-                        }
-                        for i in 0..<soul.lobes {
-                            let k = Double(i)
-                            let a = t * soul.spin * (1.6 + 0.7 * k) + k * 2.1
-                            let d = 0.35 + 0.25 * sin(t * (1.1 + 0.3 * k) + k)
-                            glow2(orbit(a, d), r * (0.75 - 0.08 * k), (i % 2 == 0 ? p.light : p.glint).opacity(0.7 * la))
-                        }
-                    case .waiting:
-                        // Luce che sale e scende, come un respiro trattenuto.
-                        let y = c.y + r * 0.45 * CGFloat(sin(t * 2.4 + .pi))
-                        glow2(CGPoint(x: c.x + r * 0.15 * CGFloat(sin(t * 0.9)), y: y), r * 1.15, p.light.opacity(la))
-                        glow2(orbit(t * 0.7 * soul.spin, 0.5), r * 0.8, p.glint.opacity(0.8 * la))
-                    case .done:
-                        // Calma: due luci che si scambiano lentamente.
-                        glow2(orbit(t * 0.35 * soul.spin, 0.4), r * 1.2, p.light.opacity(la))
-                        glow2(orbit(t * 0.35 * soul.spin + .pi, 0.5), r * 0.8, p.glint.opacity(0.75 * la))
-                    case .error:
-                        let j = CGFloat(sin(t * 31) * 0.06)
-                        glow2(CGPoint(x: c.x + r * (0.2 + j), y: c.y - r * 0.1), r * 1.2, p.light.opacity(la))
-                        glow2(orbit(t * 1.4 * soul.spin, 0.5), r * 0.8, p.glint.opacity(0.85 * la))
-                    }
-                }
-                // Volume: riflesso netto in alto, ombra sul bordo.
-                glow(CGPoint(x: c.x - r * (0.36 + soul.tilt * 0.2), y: c.y - r * 0.44), r * 0.7, .white.opacity(0.32))
-                ctx.fill(disc, with: .radialGradient(Gradient(colors: [.clear, .black.opacity(0.32)]),
-                                                     center: c, startRadius: r * 0.55, endRadius: r))
+                Sphere.paint(&ctx, size: size, t: now + soul.phase * 3, state: state, soul: soul, poke: pk, wake: wake)
             }
         }
-        .hueRotation(.degrees(soul.hue))
         .allowsHitTesting(false)
+    }
+
+    static func paint(_ ctx: inout GraphicsContext, size: CGSize, t: Double, state: SState?, soul: Soul,
+                      poke: Double = 99, wake: SState = .working) {
+        guard let state else {
+            // Dorme. Al clic si accende per un attimo in uno dei colori degli stati.
+            let an = Anima(nil, t: t, spin: soul.spin, poke: poke)
+            core(&ctx, size: size, t: t, o: SState.idleOpal, an: an, sparks: 1, bonus: -0.2, soul: soul, poke: poke)
+            if poke >= 0 && poke < 2.5 {
+                let w = poke < 0.08 ? poke / 0.08 : exp(-1.6 * (poke - 0.08))
+                ctx.drawLayer { g in
+                    var l = g
+                    l.opacity = w
+                    core(&l, size: size, t: t, o: wake.opal, an: an, sparks: 6, bonus: 0.2, soul: soul, poke: poke)
+                }
+            }
+            return
+        }
+        let an = Anima(state, t: t, spin: soul.spin, poke: poke)
+        let n: Int
+        switch state { case .working: n = 6; case .error: n = 5; case .waiting: n = 4; case .done: n = 3 }
+        core(&ctx, size: size, t: t, o: state.opal, an: an, sparks: n, bonus: state == .working ? 0.2 : 0, soul: soul, poke: poke)
+    }
+
+    private static func core(_ ctx: inout GraphicsContext, size: CGSize, t: Double, o: (milk: Color, base: Color, fire: [Color]),
+                             an: Anima, sparks n: Int, bonus: Double, soul: Soul, poke: Double) {
+        let r = min(size.width, size.height) / 2 * an.scale
+        let c = CGPoint(x: size.width / 2, y: size.height / 2)
+        let disc = Path(ellipseIn: CGRect(x: c.x - r, y: c.y - r, width: 2 * r, height: 2 * r))
+        ctx.clip(to: disc)
+        let lit: Double = 0.72 + 0.28 * an.beat + bonus
+
+        func orbit(_ a: Double, _ d: CGFloat) -> CGPoint {
+            CGPoint(x: c.x + CGFloat(cos(a)) * r * d, y: c.y + CGFloat(sin(a)) * r * d)
+        }
+        func blob(_ g: GraphicsContext, _ at: CGPoint, _ rad: CGFloat, _ col: Color) {
+            g.fill(disc, with: .radialGradient(Gradient(colors: [col, col.opacity(0)]),
+                                               center: at, startRadius: 0, endRadius: rad))
+        }
+        func streak(_ g: GraphicsContext, _ at: CGPoint, _ len: CGFloat, _ thin: CGFloat, _ ang: Double, _ col: Color, _ a: Double) {
+            var f = g
+            f.translateBy(x: at.x, y: at.y)
+            f.rotate(by: .radians(ang))
+            f.scaleBy(x: 1, y: thin)
+            f.fill(Path(ellipseIn: CGRect(x: -len, y: -len, width: 2 * len, height: 2 * len)),
+                   with: .radialGradient(Gradient(stops: [.init(color: col.opacity(a), location: 0),
+                                                          .init(color: col.opacity(a * 0.55), location: 0.45),
+                                                          .init(color: col.opacity(0), location: 1)]),
+                                         center: .zero, startRadius: 0, endRadius: len))
+        }
+
+        // Corpo: lattiginoso in alto, più profondo verso il basso.
+        ctx.fill(disc, with: .linearGradient(Gradient(stops: [.init(color: o.milk, location: 0.2), .init(color: o.base, location: 1.15)]),
+                                             startPoint: CGPoint(x: c.x - r * 0.4, y: c.y - r),
+                                             endPoint: CGPoint(x: c.x + r * 0.3, y: c.y + r)))
+
+        ctx.drawLayer { g in
+            // Macchie di colore: girano col campo, quelle interne più in fretta.
+            for (i, col) in o.fire.enumerated() {
+                let k = Double(i)
+                let a: Double = an.rot * (1.25 - 0.12 * k) + k * 1.257 + soul.phase + 0.6 * sin(t * an.drift * (0.6 + 0.2 * k) + k)
+                let wob: Double = 0.5 + 0.5 * sin(t * an.drift * (0.7 + 0.2 * k) + k * 2)
+                let d: CGFloat = (0.26 + 0.34 * CGFloat(wob)) * an.spread
+                blob(g, orbit(a, d), r * (0.58 - 0.04 * k), col.opacity(0.7 * min(1, lit)))
+            }
+            // Schegge di fuoco: ognuna con la sua forza, che sale e scende piano.
+            for j in 0..<9 {
+                let k = Double(j)
+                let col = o.fire[(j * 3 + Int(soul.phase * 10)) % o.fire.count]
+                let frac: Double = (k * 0.618 + soul.phase).truncatingRemainder(dividingBy: 1)
+                let power: Double = 0.35 + 0.65 * hash01(k + soul.phase * 7)
+                let breathe: Double = 0.55 + 0.45 * sin(t * (0.5 + 1.1 * hash01(k * 3.1 + soul.phase)) + k * 2.2)
+                let a: Double = soul.phase * 2 + k * 2.39 + an.rot * (0.6 + 0.12 * k)
+                let d: CGFloat = (0.15 + 0.68 * CGFloat(frac)) * an.spread
+                let len: CGFloat = r * CGFloat(0.2 + 0.24 * power)
+                let thin: CGFloat = CGFloat(0.26 + 0.16 * frac)
+                streak(g, orbit(a, d), len, thin, k * 1.3 + soul.phase + an.rot * 0.5, col, 0.9 * power * breathe * min(1, lit))
+            }
+        }
+        // Velo di latte: rende tutto traslucido e pastello.
+        ctx.fill(disc, with: .radialGradient(Gradient(colors: [o.milk.opacity(0.28), o.milk.opacity(0)]),
+                                             center: CGPoint(x: c.x - r * 0.25, y: c.y - r * 0.35),
+                                             startRadius: 0, endRadius: r * 0.95))
+        ctx.drawLayer { g in
+            g.blendMode = .screen
+            // Lampi di luce: ognuno nasce in un punto diverso, con forza e durata sue.
+            // Molti deboli, pochi forti; quelli forti sono fasci allungati.
+            for i in 0..<n {
+                let k = Double(i)
+                let period: Double = 1.4 + 3.2 * hash01(k * 5.3 + soul.phase)
+                let cyc: Double = (t * an.tempo + hash01(k * 9.7) * 10) / period
+                let gen: Double = floor(cyc)
+                let u: Double = cyc - gen
+                let life = 0.5
+                guard u < life else { continue }
+                let x: Double = u / life
+                let env: Double = x < 0.18 ? x / 0.18 : pow(1 - (x - 0.18) / 0.82, 2)
+                let seedK: Double = k * 31.7 + gen * 7.13 + soul.phase
+                let power: Double = pow(hash01(seedK), 1.6)
+                let ang: Double = hash01(seedK + 1.1) * 6.283 + an.rot * 0.4
+                let dist: CGFloat = 0.12 + 0.6 * CGFloat(hash01(seedK + 2.2)) + 0.08 * CGFloat(x)
+                let p = orbit(ang, dist * an.spread)
+                let a: Double = (0.35 + 0.65 * power) * env * (0.8 + 0.4 * an.beat)
+                let col = o.fire[Int(hash01(seedK + 3.3) * 4.99)]
+                blob(g, p, r * CGFloat(0.12 + 0.2 * power), Color.white.opacity(min(1, a)))
+                if power > 0.45 {
+                    let len: CGFloat = r * CGFloat(0.35 + 0.5 * power)
+                    let tilt: Double = hash01(seedK + 4.4) * 3.14 + an.rot * 0.3
+                    streak(g, p, len, 0.07, tilt, col, min(1, a * 1.1))
+                    streak(g, p, len * 0.6, 0.05, tilt + 1.5708, .white, min(1, a * 0.7))
+                }
+            }
+            // Finita: ogni tanto un riflesso di luce le passa sopra.
+            if an.sweep > -2 {
+                var f = g
+                f.translateBy(x: c.x + r * CGFloat(an.sweep), y: c.y)
+                f.rotate(by: .radians(0.5))
+                f.fill(Path(CGRect(x: -r * 0.22, y: -r * 2, width: r * 0.44, height: r * 4)),
+                       with: .linearGradient(Gradient(colors: [.white.opacity(0), .white.opacity(0.4), .white.opacity(0)]),
+                                             startPoint: CGPoint(x: -r * 0.22, y: 0), endPoint: CGPoint(x: r * 0.22, y: 0)))
+            }
+            // Clic: un lampo morbido dal centro.
+            if poke >= 0 && poke < 1 {
+                blob(g, c, r * 0.95, .white.opacity(0.5 * exp(-7 * poke)))
+            }
+            // Bordo smerigliato: un filo di luce morbida.
+            g.fill(disc, with: .radialGradient(Gradient(stops: [.init(color: .clear, location: 0.78), .init(color: .white.opacity(0.4 + 0.2 * an.beat), location: 1)]),
+                                               center: c, startRadius: 0, endRadius: r))
+        }
+        // Volume appena accennato: più scuro in basso a destra.
+        ctx.fill(disc, with: .radialGradient(Gradient(stops: [.init(color: .clear, location: 0.5), .init(color: .black.opacity(0.16), location: 1)]),
+                                             center: CGPoint(x: c.x - r * 0.35, y: c.y - r * 0.4), startRadius: 0, endRadius: r * 1.5))
     }
 }
 
-/// Il pallino chiuso: cerchio scuro con contorno, sfera ferma al centro.
-/// - al lavoro: una scia di luce gira sul contorno
+// MARK: - Effetti del cambio di stato
+
+/// Le curve di un cambio di stato, dato il tempo passato (e) in secondi. Discrete:
+/// un piccolo salto; l'errore in più trema un attimo.
+struct FX {
+    let pop: CGFloat, flash: Double, shake: CGFloat
+    init(e: Double, state: SState?) {
+        guard let s = state, s != .working, e >= 0, e < 1.2 else { pop = 1; flash = 0; shake = 0; return }
+        let strong = s == .error
+        pop = e < 0.5 ? 1 + (strong ? 0.36 : 0.3) * CGFloat(sin(.pi * e / 0.5)) : 1
+        flash = max(0, 1 - e / 0.9)
+        shake = strong && e < 0.6 ? CGFloat(3 * exp(-5 * e) * sin(40 * e)) : 0
+    }
+}
+
+/// Il pallino chiuso: cerchio scuro, sfera al centro e un anello che dice lo stato.
+/// - al lavoro: una scia iridescente gira sul contorno
 /// - ti aspetta / errore: il contorno pulsa nel colore dello stato
-/// - appena una task è pronta: la sfera fa un piccolo salto e partono due onde verdi
-/// - se c'è qualcosa di pronto mentre altro lavora: un puntino verde sul bordo
+/// - cambio di stato: la sfera fa un piccolo salto e il contorno si accende
 struct Dot: View {
     var state: SState?
     var seed: String = ""
-    var readyAt: Date? = nil
-    var hasReady = false
+    var change: Change? = nil
+    var at: Double? = nil
+    var poke: Date? = nil          // clic per gioco: si schiaccia e rimbalza come una gelatina
+    var wake: SState = .working    // il colore con cui si sveglia se dorme
 
     var body: some View {
         TimelineView(.animation) { tl in
-            let t = tl.date.timeIntervalSinceReferenceDate
-            let e = readyAt.map { tl.date.timeIntervalSince($0) } ?? 99
-            let pop = e < 0.5 ? 1 + 0.32 * sin(.pi * e / 0.5) : 1
-            let green = SState.done.accent
+            let t = at ?? tl.date.timeIntervalSinceReferenceDate
+            let e = change.map { tl.date.timeIntervalSince($0.at) } ?? 99
+            let fx = FX(e: e, state: change?.state)
+            let pk = poke.map { tl.date.timeIntervalSince($0) } ?? 99
+            let jelly: CGFloat = pk >= 0 && pk < 1.2 ? CGFloat(0.17 * exp(-5 * pk) * sin(24 * pk)) : 0
+            let pokeColor = (state ?? wake).accent
             ZStack {
                 Circle().fill(Color(red: 0.07, green: 0.07, blue: 0.08))
-                if let state {
-                    Sphere(state: state, seed: seed)
-                        .frame(width: L.core, height: L.core)
-                        .scaleEffect(pop)
+                if let c = change?.state, fx.flash > 0 {
+                    Circle().fill(c.opal.fire[0].opacity(0.16 * fx.flash))
+                        .frame(width: L.core * 1.25, height: L.core * 1.25)
+                        .blur(radius: 6)
                 }
-                ring(t: t, e: e)
-                if e < 0.9 {
-                    Circle().strokeBorder(green.opacity(1 - e / 0.9), lineWidth: 2)
+                Sphere(state: state, seed: seed, at: at, poke: poke, wake: wake)
+                    .frame(width: L.core, height: L.core)
+                    .scaleEffect(x: fx.pop * (1 + jelly), y: fx.pop * (1 - jelly))
+                ring(t: t)
+                if let c = change?.state, fx.flash > 0 {
+                    Circle().strokeBorder(c.accent.opacity(fx.flash), lineWidth: 2)
                 }
-                if hasReady && state != .done {
+                if pk >= 0 && pk < 1 {
+                    Circle().strokeBorder(pokeColor.opacity(0.8 * exp(-5 * pk)), lineWidth: 1.6)
+                }
+            }
+            .scaleEffect(x: 1 - jelly * 0.25, y: 1 + jelly * 0.25)
+            .offset(x: fx.shake)
+        }
+        .frame(width: L.dot, height: L.dot)
+        .allowsHitTesting(false)
+    }
+
+    @ViewBuilder private func ring(t: Double) -> some View {
+        switch state {
+        case .working?:
+            let s = SState.spectrum
+            ZStack {
+                Circle().strokeBorder(.white.opacity(0.16), lineWidth: 1.2)
+                Circle()
+                    .inset(by: 1)
+                    .trim(from: 0, to: 0.34)
+                    .stroke(AngularGradient(colors: [s[3].opacity(0), s[1], s[2], .white],
+                                            center: .center, startAngle: .degrees(0), endAngle: .degrees(122)),
+                            style: StrokeStyle(lineWidth: 2.2, lineCap: .round))
+                    .rotationEffect(.degrees(t * 320))
+            }
+        case .waiting?, .error?:
+            // a tempo con la sfera: respiro per "ti aspetta", battito per l'errore
+            let soul = Soul(seed)
+            let k = Anima(state!, t: t + soul.phase * 3, spin: soul.spin).beat
+            Circle().strokeBorder(state!.accent.opacity(0.4 + 0.55 * k), lineWidth: 1.6)
+        case .done?:
+            Circle().strokeBorder(.white.opacity(0.28), lineWidth: 1.2)
+        case nil:
+            Circle().strokeBorder(.white.opacity(0.14), lineWidth: 1.2)   // dorme: contorno appena visibile
+        }
+    }
+}
+
+/// Alone dietro il pallino (fuori dal ritaglio), come nella V2 ma più leggero al lavoro.
+/// Respira e batte a tempo con la sfera; nel cambio di stato fa un lampo.
+struct DotAura: View {
+    var state: SState?
+    var seed: String = ""
+    var change: Change?
+    var at: Double? = nil
+    var body: some View {
+        TimelineView(.animation) { tl in
+            let soul = Soul(seed)
+            let t = at ?? tl.date.timeIntervalSinceReferenceDate
+            let e = change.map { tl.date.timeIntervalSince($0.at) } ?? 99
+            let fx = FX(e: e, state: change?.state)
+            let beat = state.map { Anima($0, t: t + soul.phase * 3, spin: soul.spin).beat } ?? 0
+            ZStack {
+                switch state {
+                case .working?:
                     Circle()
-                        .fill(green)
-                        .overlay(Circle().strokeBorder(Color(red: 0.07, green: 0.07, blue: 0.08), lineWidth: 1.5))
-                        .frame(width: 12, height: 12)
-                        .offset(x: L.dot * 0.35, y: -L.dot * 0.35)
+                        .stroke(AngularGradient(colors: SState.spectrum, center: .center, angle: .degrees(t * 140)), lineWidth: 5)
+                        .blur(radius: 7)
+                        .opacity(0.5)
+                case .waiting?, .error?:
+                    Circle().fill(state!.accent.opacity(0.22 + 0.33 * beat)).blur(radius: 10)
+                case .done?:
+                    Circle().fill(SState.done.accent.opacity(0.16)).blur(radius: 9)
+                default:
+                    EmptyView()
+                }
+                if let c = change?.state, fx.flash > 0 {
+                    Circle().fill(c.accent.opacity(0.8 * fx.flash))
+                        .blur(radius: 14)
+                        .scaleEffect(1.2 + 0.6 * CGFloat(e))
                 }
             }
         }
         .frame(width: L.dot, height: L.dot)
         .allowsHitTesting(false)
     }
-
-    @ViewBuilder private func ring(t: Double, e: Double) -> some View {
-        switch state {
-        case .waiting?, .error?:
-            let k = (sin(t * 2.6) + 1) / 2
-            Circle().strokeBorder(state!.accent.opacity(0.45 + 0.45 * k), lineWidth: 1.6)
-        case .working?:
-            ZStack {
-                Circle().strokeBorder(.white.opacity(0.18), lineWidth: 1.2)
-                Circle()
-                    .inset(by: 1)
-                    .trim(from: 0, to: 0.32)
-                    .stroke(AngularGradient(colors: [SState.working.accent.opacity(0), SState.working.accent, .white],
-                                            center: .center, startAngle: .degrees(0), endAngle: .degrees(115)),
-                            style: StrokeStyle(lineWidth: 2.2, lineCap: .round))
-                    .rotationEffect(.degrees(t * 320))
-            }
-        default:
-            Circle().strokeBorder(.white.opacity(0.28), lineWidth: 1.2)
-        }
-    }
 }
 
-/// Due onde che escono dal pallino quando una task è pronta (fuori dal ritaglio del pannello).
-struct ReadyRipple: View {
-    var readyAt: Date?
+/// Onde che escono dal pallino quando una sessione cambia stato (fuori dal ritaglio del pannello).
+struct ChangeRings: View {
+    var change: Change?
     var body: some View {
         TimelineView(.animation) { tl in
-            let e = readyAt.map { tl.date.timeIntervalSince($0) } ?? 99
+            let e = change.map { tl.date.timeIntervalSince($0.at) } ?? 99
             ZStack {
-                ForEach(0..<2) { i in
-                    let p = min(max((e - Double(i) * 0.3) / 0.9, 0), 1)
-                    if p > 0 && p < 1 {
-                        Circle()
-                            .stroke(SState.done.accent.opacity(0.8 * (1 - p)), lineWidth: 1.5)
-                            .scaleEffect(1 + 0.85 * p)
+                if let c = change, c.state != .working, e < 1.6 {
+                    let strong = c.state == .error
+                    ForEach(0..<(strong ? 3 : 2), id: \.self) { i in
+                        let p = min(max((e - Double(i) * 0.25) / 0.9, 0), 1)
+                        if p > 0 && p < 1 {
+                            Circle()
+                                .stroke(c.state.accent.opacity(0.8 * (1 - p)), lineWidth: 1.5)
+                                .scaleEffect(1 + (strong ? 1.0 : 0.85) * p)
+                        }
                     }
                 }
             }
         }
         .frame(width: L.dot, height: L.dot)
         .allowsHitTesting(false)
+    }
+}
+
+/// Quante sessioni hanno finito: numero verde sul bordo del pallino.
+struct CountBadge: View {
+    let n: Int
+    var color: Color = SState.done.accent
+    var body: some View {
+        let s = n > 99 ? "99+" : "\(n)"
+        Text(s)
+            .font(.system(size: 10, weight: .bold, design: .rounded))
+            .foregroundStyle(Color(red: 0.02, green: 0.16, blue: 0.12))
+            .fixedSize()
+            .offset(x: s.hasPrefix("1") && s.count == 1 ? -0.5 : 0)   // l'"1" pesa a destra
+            .padding(.horizontal, s.count > 1 ? 4 : 0)
+            .frame(minWidth: 16, minHeight: 16)
+            .background(Capsule().fill(color))
+            .padding(1.5)
+            .background(Capsule().fill(Color(red: 0.07, green: 0.07, blue: 0.08)))
+            .allowsHitTesting(false)
     }
 }
 
@@ -477,6 +817,8 @@ struct ReadyRipple: View {
 final class DragNSView: NSView {
     var onStart: (() -> Void)?
     var onEnd: (() -> Void)?
+    var onTap: ((NSPoint, NSSize) -> Void)?      // clic senza spostare: punto nella vista
+    var snap: ((NSPoint) -> NSPoint)?            // calamita: corregge l'origine della finestra
     private var startMouse: NSPoint?
     private var startOrigin: NSPoint?
     private var moved = false
@@ -496,10 +838,13 @@ final class DragNSView: NSView {
             moved = true
             onStart?()
         }
-        w.setFrameOrigin(NSPoint(x: o.x + dx, y: o.y + dy))
+        var p = NSPoint(x: o.x + dx, y: o.y + dy)
+        if let snap { p = snap(p) }
+        w.setFrameOrigin(p)
     }
     override func mouseUp(with event: NSEvent) {
         if moved { onEnd?() }
+        else if startMouse != nil { onTap?(convert(event.locationInWindow, from: nil), bounds.size) }
         startMouse = nil
         moved = false
     }
@@ -508,22 +853,34 @@ final class DragNSView: NSView {
 struct DragHandle: NSViewRepresentable {
     var onStart: () -> Void
     var onEnd: () -> Void
+    var onTap: (NSPoint, NSSize) -> Void
+    var snap: (NSPoint) -> NSPoint
     func makeNSView(context: Context) -> DragNSView { let v = DragNSView(); update(v); return v }
     func updateNSView(_ v: DragNSView, context: Context) { update(v) }
-    private func update(_ v: DragNSView) { v.onStart = onStart; v.onEnd = onEnd }
+    private func update(_ v: DragNSView) { v.onStart = onStart; v.onEnd = onEnd; v.onTap = onTap; v.snap = snap }
 }
 
 // MARK: - Viste
 
+/// "ora", "4 min", "2 h": da quanto la sessione è in questo stato.
+func age(_ d: Date, now: Date = Date()) -> String {
+    let s = max(0, now.timeIntervalSince(d))
+    if s < 60 { return "ora" }
+    if s < 3600 { return "\(Int(s / 60)) min" }
+    return "\(Int(s / 3600)) h"
+}
+
 struct Row: View {
     let s: Session
+    var flash: Date? = nil
     let onOpen: () -> Void
     let onDismiss: () -> Void
     @State private var hover = false
 
     var body: some View {
+        let shape = RoundedRectangle(cornerRadius: min(L.rowCorner, L.rowH(s) / 2), style: .continuous)
         HStack(spacing: 10) {
-            Sphere(state: s.state, seed: s.id).frame(width: 14, height: 14)
+            Sphere(state: s.state, seed: s.id).frame(width: 18, height: 18)
             VStack(alignment: .leading, spacing: 2) {
                 Text(s.title)
                     .font(.system(size: 12, weight: .medium))
@@ -541,20 +898,50 @@ struct Row: View {
                 Button(action: onDismiss) {
                     Image(systemName: "xmark")
                         .font(.system(size: 9, weight: .semibold))
-                        .foregroundStyle(.white.opacity(0.55))
-                        .frame(width: 18, height: 18)
-                        .background(Circle().fill(.white.opacity(0.08)))
+                        .foregroundStyle(.white.opacity(0.6))
+                        .frame(width: 20, height: 20)
+                        .background(Circle().fill(.white.opacity(0.1)))
                 }
                 .buttonStyle(.plain)
                 .help("Togli dalla lista")
+            } else {
+                TimelineView(.periodic(from: .now, by: 20)) { tl in
+                    Text(age(s.since, now: tl.date))
+                        .font(.system(size: 10.5, weight: .medium))
+                        .monospacedDigit()
+                        .foregroundStyle(s.state == .done ? s.state.accent.opacity(0.7) : .white.opacity(0.32))
+                }
             }
         }
-        .padding(.horizontal, 10)
+        .padding(.leading, 14)
+        .padding(.trailing, 14)
         .frame(height: L.rowH(s))
-        .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(.white.opacity(hover ? 0.07 : 0)))
-        .contentShape(Rectangle())
+        .background {
+            ZStack {
+                shape.fill(.white.opacity(hover ? 0.08 : 0))
+                if let flash { RowFlash(at: flash, color: s.state.accent, shape: shape) }
+            }
+        }
+        .contentShape(shape)
         .onHover { hover = $0 }
         .onTapGesture(perform: onOpen)
+    }
+}
+
+/// La riga che ha appena cambiato stato si accende e poi si spegne piano.
+struct RowFlash: View {
+    let at: Date
+    let color: Color
+    let shape: RoundedRectangle
+    var body: some View {
+        TimelineView(.animation(minimumInterval: nil, paused: Date().timeIntervalSince(at) > 3)) { tl in
+            let e = tl.date.timeIntervalSince(at)
+            let k = e < 0 ? 0 : max(0, 1 - e / 3)
+            ZStack {
+                shape.fill(color.opacity(0.12 * k))
+                shape.strokeBorder(color.opacity(0.35 * k), lineWidth: 1)
+            }
+        }
     }
 }
 
@@ -565,60 +952,82 @@ struct OverlayView: View {
     var onDragStart: () -> Void
     var onDragEnd: () -> Void
     var onResetPosition: () -> Void
+    var onAction: (OverlayAction) -> Void = { _ in }
+    var snap: (NSPoint) -> NSPoint = { $0 }
 
     var body: some View {
         let ss = store.sessions
-        let hidden = ss.isEmpty && !ui.summoned
         let hA: HorizontalAlignment = ui.leading ? .leading : .trailing
         let align = Alignment(horizontal: hA, vertical: ui.top ? .top : .bottom)
         let w = ui.expanded ? L.panelW : L.dot
         let h = ui.expanded ? L.panelH(ss) : L.dot
-        let corner: CGFloat = ui.expanded ? 20 : L.dot / 2
+        let corner: CGFloat = ui.expanded ? L.corner : L.dot / 2
         let shape = RoundedRectangle(cornerRadius: corner, style: .continuous)
+        let dotInset = ui.expanded ? L.pad : 0
+        let done = ss.filter { $0.state == .done }.count
 
         ZStack(alignment: align) {
             Color.clear
             ZStack(alignment: align) {
-                shape.fill(Color(red: 0.07, green: 0.07, blue: 0.08))
+                shape.fill(Color(red: 0.06, green: 0.06, blue: 0.075))
                 VStack(alignment: hA, spacing: 0) {
                     if ui.top { header; rows } else { rows; header }
                 }
             }
             .frame(width: w, height: h, alignment: align)
             .clipShape(shape)
-            .overlay(shape.strokeBorder(.white.opacity(ui.expanded ? 0.16 : 0), lineWidth: 1))
-            .overlay(alignment: align) {
-                ReadyRipple(readyAt: store.readyAt).padding(ui.expanded ? L.pad : 0)
-            }
+            .overlay(shape.strokeBorder(.white.opacity(ui.expanded ? 0.14 : 0), lineWidth: 1))
             .shadow(color: .black.opacity(0.35), radius: 10, y: 3)
+            .background(alignment: align) {
+                DotAura(state: ss.first?.state, seed: ss.first?.id ?? "", change: store.change).padding(dotInset)
+            }
+            .overlay(alignment: align) {
+                ZStack {
+                    ChangeRings(change: store.change)
+                    if done > 0 {
+                        CountBadge(n: done).offset(x: L.dot * 0.36, y: -L.dot * 0.36)
+                    }
+                }
+                .frame(width: L.dot, height: L.dot)
+                .padding(dotInset)
+            }
             .padding(L.margin)
-            .opacity(hidden ? 0 : 1)
-            .scaleEffect(hidden ? 0.5 : 1, anchor: UnitPoint(x: ui.leading ? 0 : 1, y: ui.top ? 0 : 1))
+
         }
-        .animation(.spring(response: 0.26, dampingFraction: 0.9), value: ui.expanded)
+        .animation(ui.expanded ? .spring(response: 0.2, dampingFraction: 0.86)       // apertura: parte subito
+                               : .spring(response: 0.3, dampingFraction: 1), value: ui.expanded)  // chiusura: morbida
         .animation(.spring(response: 0.32, dampingFraction: 0.85), value: ss)
-        .animation(.easeOut(duration: 0.2), value: hidden)
         .environment(\.colorScheme, .dark)
     }
 
     private var header: some View {
         let pad = ui.expanded ? L.pad : 0
-        return HStack(spacing: 8) {
-            if !ui.leading { Spacer(minLength: 0) }
-            if ui.leading { Dot(state: store.sessions.first?.state, seed: store.sessions.first?.id ?? "", readyAt: store.readyAt, hasReady: store.sessions.contains { $0.state == .done }) }
+        let lead = store.sessions.first
+        let dot = Dot(state: lead?.state, seed: lead?.id ?? "empty", change: store.change, poke: ui.poke, wake: ui.wake)
+        return HStack(spacing: 0) {
+            if ui.leading { dot }
             if ui.expanded {
                 summaryView
-                    .font(.system(size: 11, weight: .medium))
                     .lineLimit(1)
-                    .padding(.horizontal, 4)
+                    .padding(.horizontal, 12)
                     .transition(.opacity.animation(.easeOut(duration: 0.12)))
             }
-            if !ui.leading { Dot(state: store.sessions.first?.state, seed: store.sessions.first?.id ?? "", readyAt: store.readyAt, hasReady: store.sessions.contains { $0.state == .done }) }
-            if ui.leading { Spacer(minLength: 0) }
+            Spacer(minLength: 0)
+            if !ui.leading { dot }
         }
         .padding(pad)
         .frame(height: L.dot + 2 * pad)
-        .background { if !snapshotMode { DragHandle(onStart: onDragStart, onEnd: onDragEnd) } }
+        .background {
+            if !snapshotMode {
+                DragHandle(onStart: onDragStart, onEnd: onDragEnd,
+                           onTap: { p, size in
+                               // clic sulla sfera (non sul resto della testata): reagisce per gioco
+                               let cx = ui.leading ? pad + L.dot / 2 : size.width - pad - L.dot / 2
+                               if hypot(p.x - cx, p.y - size.height / 2) <= L.dot / 2 + 3 { onAction(.poke) }
+                           },
+                           snap: snap)
+            }
+        }
         .contextMenu {
             Button("Riporta in alto a destra", action: onResetPosition)
             Toggle("Apri all'avvio del Mac", isOn: Binding(
@@ -636,28 +1045,121 @@ struct OverlayView: View {
     }
 
     @ViewBuilder private var rows: some View {
-        if ui.expanded {
+        if ui.expanded && store.sessions.isEmpty {
+            EmptyPanel(ui: ui, onNew: { onAction(.newSession) }, onResume: { onAction(.resume) })
+                .padding(.horizontal, L.pad)
+                .padding(ui.top ? .bottom : .top, L.pad)
+                .frame(width: L.panelW)
+                .transition(.opacity.animation(.easeOut(duration: 0.14)))
+        } else if ui.expanded {
             VStack(spacing: 0) {
                 ForEach(Array(store.sessions.prefix(L.maxRows))) { s in
-                    Row(s: s, onOpen: { onOpen(s) }, onDismiss: { store.dismiss(s) })
+                    Row(s: s, flash: store.change?.id == s.id ? store.change?.at : nil,
+                        onOpen: { onOpen(s) }, onDismiss: { store.dismiss(s) })
                 }
             }
-            .padding(.horizontal, 5)
-            .padding(ui.top ? .bottom : .top, 6)
+            .padding(.horizontal, L.pad)
+            .padding(ui.top ? .bottom : .top, L.pad)
             .frame(width: L.panelW)
             .transition(.opacity.animation(.easeOut(duration: 0.14)))
         }
     }
 
-    private var summaryView: Text {
+    /// Un conteggio per stato: "1 ti aspetta  2 al lavoro  3 finite".
+    private var summaryView: some View {
         let all = store.sessions
-        let n = all.count
-        if n == 0 { return Text("Nessuna sessione attiva").foregroundColor(.white.opacity(0.45)) }
-        let total = Text(n == 1 ? "1 sessione" : "\(n) sessioni").foregroundColor(.white.opacity(0.45))
-        guard let lead = all.first?.state, lead == .waiting || lead == .error else { return total }
-        let c = all.filter { $0.state == lead }.count
-        let word = lead == .waiting ? (c == 1 ? "ti aspetta" : "ti aspettano") : (c == 1 ? "errore" : "errori")
-        return Text("\(c) \(word)").foregroundColor(lead.accent) + Text("  ·  ").foregroundColor(.white.opacity(0.25)) + total
+        let groups: [(SState, Int)] = [SState.waiting, .error, .working, .done].compactMap { st in
+            let n = all.filter { $0.state == st }.count
+            return n > 0 ? (st, n) : nil
+        }
+        let compact = groups.count >= 3
+        return HStack(spacing: compact ? 11 : 12) {
+            if groups.isEmpty {
+                Text("Nessuna sessione")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(.white.opacity(0.45))
+            }
+            ForEach(groups, id: \.0) { st, n in
+                HStack(spacing: 5) {
+                    Circle().fill(st.accent)
+                        .frame(width: 7, height: 7)
+                        .shadow(color: st.accent.opacity(0.9), radius: 3)
+                    Text("\(n)")
+                        .font(.system(size: 12, weight: .semibold, design: .rounded))
+                        .monospacedDigit()
+                        .foregroundStyle(.white.opacity(0.95))
+                    if !compact {
+                        Text(word(st, n))
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(.white.opacity(0.5))
+                    }
+                }
+                .help("\(n) \(word(st, n))")
+            }
+        }
+    }
+
+    private func word(_ st: SState, _ n: Int) -> String {
+        switch st {
+        case .waiting: n == 1 ? "ti aspetta" : "ti aspettano"
+        case .error: n == 1 ? "errore" : "errori"
+        case .working: "al lavoro"
+        case .done: n == 1 ? "finita" : "finite"
+        }
+    }
+}
+
+enum OverlayAction { case poke, newSession, resume }
+
+/// Pannello quando non c'è nessuna sessione: una frase, due azioni e il giochino della sfera.
+struct EmptyPanel: View {
+    @ObservedObject var ui: UIState
+    var onNew: () -> Void
+    var onResume: () -> Void
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Text(Quips.all[ui.quip % Quips.all.count])
+                .font(.system(size: 12.5, weight: .medium))
+                .foregroundStyle(.white.opacity(0.88))
+                .lineLimit(2)
+                .frame(maxWidth: .infinity, minHeight: 34, alignment: .topLeading)
+            HStack(spacing: 6) {
+                PillButton(title: "Nuova sessione", icon: "plus", primary: true, action: onNew)
+                PillButton(title: "Riprendi l'ultima", icon: "arrow.uturn.backward", primary: false, action: onResume)
+            }
+            .padding(.top, 6)
+            Text(Quips.boops(ui.boops))
+                .font(.system(size: 10.5, weight: .medium))
+                .foregroundStyle(.white.opacity(0.36))
+                .padding(.top, 10)
+                .contentTransition(.numericText())
+                .animation(.snappy, value: ui.boops)
+        }
+        .padding(.horizontal, 14)
+        .padding(.top, 4)
+        .frame(height: L.emptyH, alignment: .top)
+    }
+}
+
+struct PillButton: View {
+    let title: String
+    let icon: String
+    let primary: Bool
+    let action: () -> Void
+    @State private var hover = false
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 5) {
+                Image(systemName: icon).font(.system(size: 10, weight: .bold))
+                Text(title).font(.system(size: 11.5, weight: .semibold)).lineLimit(1)
+            }
+            .foregroundStyle(primary ? Color.black.opacity(0.85) : .white.opacity(0.9))
+            .frame(maxWidth: .infinity, minHeight: 32)
+            .background(Capsule().fill(primary ? .white.opacity(hover ? 1 : 0.9) : .white.opacity(hover ? 0.14 : 0.08)))
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .onHover { hover = $0 }
     }
 }
 
@@ -809,6 +1311,127 @@ enum HookSetup {
     }
 }
 
+// MARK: - Aggiornamenti automatici
+
+/// Ogni 6 ore guarda su GitHub se c'è una versione più nuova. Se c'è, la scarica e la
+/// prepara; appena non stai usando la sfera, si sostituisce e si riapre dov'era.
+final class Updater {
+    static let repo = "sevanmammoli-yc/claude-sessions"
+    static let asset = "Claude-Sessions.zip"
+    private let isIdle: () -> Bool
+    private var timers: [Timer] = []
+    private var busy = false
+    private var ready: (dir: URL, app: URL, version: String)?
+
+    init(isIdle: @escaping () -> Bool) { self.isIdle = isIdle }
+
+    static var current: String { Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0" }
+
+    func start() {
+        // Solo per l'app vera (non per le prove dal terminale) e se puoi sostituirla.
+        let app = Bundle.main.bundleURL
+        guard app.pathExtension == "app", ProcessInfo.processInfo.environment["CS_NO_UPDATE"] == nil,
+              FileManager.default.isWritableFile(atPath: app.deletingLastPathComponent().path) else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 20) { [weak self] in self?.check() }
+        for (every, job) in [(6 * 3600.0, { [weak self] in self?.check() }), (30.0, { [weak self] in self?.installIfIdle() })] {
+            let t = Timer(timeInterval: every, repeats: true) { _ in job() }
+            RunLoop.main.add(t, forMode: .common)
+            timers.append(t)
+        }
+    }
+
+    /// "0.10.0" è più nuova di "0.9.2".
+    static func isNewer(_ a: String, than b: String) -> Bool {
+        let parts = { (s: String) in s.split(separator: ".").map { Int($0.prefix { $0.isNumber }) ?? 0 } }
+        let x = parts(a), y = parts(b)
+        for i in 0..<max(x.count, y.count) {
+            let u = i < x.count ? x[i] : 0, v = i < y.count ? y[i] : 0
+            if u != v { return u > v }
+        }
+        return false
+    }
+
+    func check() {
+        guard !busy, ready == nil else { return }
+        busy = true
+        var req = URLRequest(url: URL(string: "https://api.github.com/repos/\(Self.repo)/releases/latest")!)
+        req.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+        req.setValue("ClaudeSessions-Updater", forHTTPHeaderField: "User-Agent")
+        URLSession.shared.dataTask(with: req) { [weak self] data, _, _ in
+            guard let self else { return }
+            guard let data, let o = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let tag = o["tag_name"] as? String,
+                  let assets = o["assets"] as? [[String: Any]],
+                  let link = assets.first(where: { $0["name"] as? String == Self.asset })?["browser_download_url"] as? String,
+                  let zip = URL(string: link), zip.host == "github.com" else { return self.finish() }
+            let version = tag.hasPrefix("v") ? String(tag.dropFirst()) : tag
+            // Una versione che non si è riuscita a installare non si riprova all'infinito.
+            guard Self.isNewer(version, than: Self.current),
+                  UserDefaults.standard.string(forKey: "updateTried") != version else { return self.finish() }
+            URLSession.shared.downloadTask(with: zip) { file, resp, _ in
+                defer { self.finish() }
+                guard let file, (resp as? HTTPURLResponse)?.statusCode == 200 else { return }
+                self.prepare(zip: file, version: version)
+            }.resume()
+        }.resume()
+    }
+
+    private func finish() { DispatchQueue.main.async { self.busy = false } }
+
+    /// Scompatta lo zip accanto all'app e controlla che sia davvero Claude Sessions, integra.
+    private func prepare(zip file: URL, version: String) {
+        let fm = FileManager.default
+        let dest = Bundle.main.bundleURL
+        guard let dir = try? fm.url(for: .itemReplacementDirectory, in: .userDomainMask, appropriateFor: dest, create: true) else { return }
+        let zip = dir.appendingPathComponent(Self.asset)
+        let app = dir.appendingPathComponent(dest.lastPathComponent)
+        func fail() { try? fm.removeItem(at: dir) }
+        guard (try? fm.moveItem(at: file, to: zip)) != nil,
+              Self.run("/usr/bin/ditto", ["-x", "-k", zip.path, dir.path]) == 0,
+              let b = Bundle(url: app), b.bundleIdentifier == Bundle.main.bundleIdentifier,
+              b.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String == version,
+              Self.run("/usr/bin/codesign", ["--verify", "--deep", "--strict", app.path]) == 0 else { return fail() }
+        DispatchQueue.main.async {
+            self.ready = (dir, app, version)
+            self.installIfIdle()
+        }
+    }
+
+    /// Sostituisce l'app appena si chiude e la riapre. Se lo scambio non riesce, rimette la vecchia.
+    func installIfIdle() {
+        guard let r = ready, isIdle() else { return }
+        ready = nil
+        UserDefaults.standard.set(r.version, forKey: "updateTried")
+        let dest = Bundle.main.bundleURL
+        let old = r.dir.appendingPathComponent("old.app")
+        let script = """
+        while kill -0 \(ProcessInfo.processInfo.processIdentifier) 2>/dev/null; do sleep 0.2; done
+        if mv "$1" "$3"; then
+          mv "$2" "$1" || mv "$3" "$1"
+        fi
+        xattr -dr com.apple.quarantine "$1" 2>/dev/null
+        open "$1" --args --updated
+        rm -rf "$4"
+        """
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/bin/sh")
+        p.arguments = ["-c", script, "sh", dest.path, r.app.path, old.path, r.dir.path]
+        guard (try? p.run()) != nil else { return }
+        NSApp.terminate(nil)
+    }
+
+    @discardableResult static func run(_ tool: String, _ args: [String]) -> Int32 {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: tool)
+        p.arguments = args
+        p.standardOutput = FileHandle.nullDevice
+        p.standardError = FileHandle.nullDevice
+        guard (try? p.run()) != nil else { return -1 }
+        p.waitUntilExit()
+        return p.terminationStatus
+    }
+}
+
 // MARK: - Finestra e controllo
 
 final class OverlayPanel: NSPanel {
@@ -821,11 +1444,13 @@ final class Controller: NSObject {
     let ui = UIState()
     var panel: OverlayPanel!
     private var timer: Timer?
-    private var enterAt: Date?
     private var leaveAt: Date?
     private var holdUntil: Date?
     private var dragging = false
     private var waitForExit = false      // dopo uno spostamento non si apre finché non esci
+    private var dragOffset = NSPoint.zero   // centro del pallino rispetto all'origine della finestra
+    private var snappedTo: Int?
+    private var updater: Updater?
     private let forceExpanded = ProcessInfo.processInfo.environment["CS_FORCE_EXPANDED"] == "1"
 
     func start() {
@@ -844,14 +1469,21 @@ final class Controller: NSObject {
                                onOpen: { [weak self] s in self?.open(s) },
                                onDragStart: { [weak self] in self?.dragStarted() },
                                onDragEnd: { [weak self] in self?.dragEnded() },
-                               onResetPosition: { [weak self] in self?.resetPosition() })
+                               onResetPosition: { [weak self] in self?.resetPosition() },
+                               onAction: { [weak self] a in self?.act(a) },
+                               snap: { [weak self] o in self?.snap(o) ?? o })
         let host = NSHostingView(rootView: view)
         host.frame = NSRect(origin: .zero, size: size)
         panel.contentView = host
 
         restorePosition()
         panel.orderFrontRegardless()
-        if forceExpanded { ui.expanded = true } else { summon() }
+        if forceExpanded { ui.expanded = true }
+        else if CommandLine.arguments.contains("--updated") { ui.poke = Date() }   // dopo l'aggiornamento: resta dov'era e saluta
+        else { summon() }
+
+        updater = Updater(isIdle: { [weak self] in self?.isIdle() ?? false })
+        updater?.start()
 
         let t = Timer(timeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in self?.tick() }
         RunLoop.main.add(t, forMode: .common)
@@ -875,21 +1507,21 @@ final class Controller: NSObject {
             if now < h { panel.ignoresMouseEvents = false; return }
             holdUntil = nil; leaveAt = now; ui.summoned = false
         }
-        let empty = store.sessions.isEmpty
-        let inside = !empty && contentRect().insetBy(dx: -3, dy: -3).contains(NSEvent.mouseLocation)
+        let inside = contentRect().insetBy(dx: -6, dy: -6).contains(NSEvent.mouseLocation)
         panel.ignoresMouseEvents = !inside
         if inside {
             leaveAt = nil
             if !ui.expanded && !waitForExit && NSEvent.pressedMouseButtons == 0 {
-                if enterAt == nil { enterAt = now }
-                if now.timeIntervalSince(enterAt!) > 0.06 { ui.expanded = true }
+                if store.sessions.isEmpty {   // una frase nuova ogni volta che apri il pannello vuoto
+                    ui.quip = (ui.quip + Int.random(in: 1..<Quips.all.count)) % Quips.all.count
+                }
+                ui.expanded = true   // apre appena entri nella zona, senza attese
             }
         } else {
-            enterAt = nil
             waitForExit = false
             if ui.expanded {
                 if leaveAt == nil { leaveAt = now }
-                if now.timeIntervalSince(leaveAt!) > 0.25 || empty { ui.expanded = false; leaveAt = nil }
+                if now.timeIntervalSince(leaveAt!) > 0.25 { ui.expanded = false; leaveAt = nil }
             }
         }
     }
@@ -899,17 +1531,83 @@ final class Controller: NSObject {
         holdUntil = nil
         ui.summoned = false
         ui.expanded = false
+        snappedTo = nil
+        let r = contentRect(), f = panel.frame
+        dragOffset = NSPoint(x: r.midX - f.minX, y: r.midY - f.minY)
+    }
+
+    /// Punti d'appoggio: i 4 angoli e il centro del bordo in alto e in basso. Vicino a uno,
+    /// la sfera ci si attacca come a una calamita; altrove resta dove la lasci.
+    private func snap(_ origin: NSPoint) -> NSPoint {
+        let c = NSPoint(x: origin.x + dragOffset.x, y: origin.y + dragOffset.y)
+        guard let vf = (NSScreen.screens.first { $0.frame.contains(c) } ?? NSScreen.main)?.visibleFrame else { return origin }
+        let h = L.dot / 2
+        let left = vf.minX + 14 + h, right = vf.maxX - 14 - h, top = vf.maxY - 10 - h, bottom = vf.minY + 12 + h
+        let anchors = [NSPoint(x: right, y: top), NSPoint(x: right, y: bottom), NSPoint(x: left, y: top),
+                       NSPoint(x: left, y: bottom), NSPoint(x: vf.midX, y: top), NSPoint(x: vf.midX, y: bottom)]
+        let best = anchors.enumerated().min { hypot($0.1.x - c.x, $0.1.y - c.y) < hypot($1.1.x - c.x, $1.1.y - c.y) }!
+        guard hypot(best.1.x - c.x, best.1.y - c.y) < 56 else { snappedTo = nil; return origin }
+        if snappedTo != best.0 {   // appena si aggancia: un piccolo scatto sul trackpad
+            snappedTo = best.0
+            NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now)
+        }
+        return NSPoint(x: best.1.x - dragOffset.x, y: best.1.y - dragOffset.y)
+    }
+
+    private func act(_ a: OverlayAction) {
+        switch a {
+        case .poke:
+            if store.sessions.isEmpty {
+                ui.boops += 1
+                UserDefaults.standard.set(ui.boops, forKey: "boops")
+            }
+            ui.poke = Date()
+        case .newSession: openClaude("claude://code/new?source=desktop_action")
+        case .resume: openClaude("claude://code/continue?session=last")
+        }
+    }
+
+    /// Apre un link dell'app Claude; se non va, apre almeno l'app.
+    private func openClaude(_ link: String) {
+        ui.expanded = false
+        waitForExit = true
+        let ws = NSWorkspace.shared
+        if let u = URL(string: link), ws.urlForApplication(toOpen: u) != nil, ws.open(u) { return }
+        if let app = ws.urlForApplication(withBundleIdentifier: "com.anthropic.claudefordesktop") {
+            ws.openApplication(at: app, configuration: NSWorkspace.OpenConfiguration())
+        }
+    }
+
+    /// Non la stai usando: chiusa, ferma, col mouse lontano e senza effetti in corso.
+    private func isIdle() -> Bool {
+        guard !ui.expanded, !dragging, holdUntil == nil else { return false }
+        if let c = store.change, Date().timeIntervalSince(c.at) < 5 { return false }
+        return !contentRect().insetBy(dx: -120, dy: -120).contains(NSEvent.mouseLocation)
     }
 
     private func dragEnded() {
         dragging = false
         waitForExit = true
-        enterAt = nil
         snapAfterDrag()
     }
 
     private func open(_ s: Session) {
         let ws = NSWorkspace.shared
+        defer {
+            if s.state == .done || s.state == .error { store.dismiss(s) }   // restano finché non le apri
+            ui.expanded = false
+            waitForExit = true
+        }
+        // App Claude: il link porta dritto alla sessione, non solo all'app.
+        if s.entry == "claude-desktop" {
+            var c = URLComponents(string: "claude://code/continue")!
+            if let h = s.host, h.range(of: "^local_[A-Za-z0-9-]{1,64}$", options: .regularExpression) != nil {
+                c.queryItems = [URLQueryItem(name: "session", value: h), URLQueryItem(name: "source", value: "url_external")]
+            } else {
+                c = URLComponents(string: "claude://code/main-window")!
+            }
+            if let url = c.url, ws.open(url) { return }
+        }
         var bundle = "com.anthropic.claudefordesktop"
         if s.entry != "claude-desktop" {
             switch s.term ?? "" {
@@ -925,10 +1623,8 @@ final class Controller: NSObject {
         if let url = ws.urlForApplication(withBundleIdentifier: bundle) {
             ws.openApplication(at: url, configuration: NSWorkspace.OpenConfiguration())
         }
-        if s.state == .done { store.dismiss(s) }   // "finita" resta finché non la apri
-        ui.expanded = false
-        waitForExit = true
     }
+
 
     /// Aprendo l'app (doppio clic, Spotlight) il pallino viene sullo schermo dove hai il mouse
     /// e mostra la lista per qualche secondo.
@@ -1000,64 +1696,103 @@ let snapshotMode = ProcessInfo.processInfo.environment["CS_SNAPSHOT"] != nil
 @MainActor func renderSnapshots(to dir: String) {
     let store = Store()
     func write<V: View>(_ v: V, _ name: String) {
-        let r = ImageRenderer(content: v)
+        let r = ImageRenderer(content: v.environment(\.colorScheme, .dark))
         r.scale = 3
         if let img = r.nsImage, let tiff = img.tiffRepresentation,
            let png = NSBitmapImageRep(data: tiff)?.representation(using: .png, properties: [:]) {
             try? png.write(to: URL(fileURLWithPath: dir + "/" + name + ".png"))
         }
     }
-    for (name, expanded, wall) in [("collapsed-dark", false, Color(white: 0.12)),
-                                   ("collapsed-light", false, Color(white: 0.93)),
-                                   ("expanded", true, Color(white: 0.93))] {
+    let wall = Color(white: 0.16)
+    for (name, expanded) in [("collapsed", false), ("expanded", true)] {
         let ui = UIState(); ui.expanded = expanded
         write(OverlayView(store: store, ui: ui, onOpen: { _ in }, onDragStart: {}, onDragEnd: {}, onResetPosition: {})
                 .frame(width: L.windowSize.width, height: L.windowSize.height).background(wall), name)
     }
-    let strip = HStack(spacing: 18) {
+    // Pallino per stato, con alone e numero di finite.
+    let label = { (s: String) in Text(s).font(.system(size: 10)).foregroundStyle(.white.opacity(0.6)) }
+    let strip = HStack(spacing: 34) {
         ForEach([SState.working, .waiting, .done, .error], id: \.self) { st in
-            VStack(spacing: 8) { Dot(state: st); Text(st.label).font(.system(size: 10)).foregroundStyle(.white.opacity(0.6)) }
+            VStack(spacing: 14) {
+                ZStack {
+                    Dot(state: st, seed: "demo-b", at: 100)
+                    if st == .done { CountBadge(n: 3).offset(x: L.dot * 0.36, y: -L.dot * 0.36) }
+                }
+                label(st.label)
+            }
         }
-        VStack(spacing: 8) { Dot(state: .working, hasReady: true); Text("Lavora + pronta").font(.system(size: 10)).foregroundStyle(.white.opacity(0.6)) }
-        VStack(spacing: 8) {
-            ZStack { ReadyRipple(readyAt: Date().addingTimeInterval(-0.45)); Dot(state: .done, readyAt: Date().addingTimeInterval(-0.25)) }
-            Text("Appena pronta").font(.system(size: 10)).foregroundStyle(.white.opacity(0.6))
+    }.padding(40).background(wall)
+    write(strip, "states")
+    // Cambio di stato: istanti dopo l'errore e dopo la fine.
+    let moments = VStack(alignment: .leading, spacing: 30) {
+        ForEach([SState.done, .error], id: \.self) { st in
+            HStack(spacing: 44) {
+                ForEach([0.05, 0.2, 0.4, 0.7], id: \.self) { e in
+                    let c = Change(id: "x", state: st, title: "Demo", at: Date().addingTimeInterval(-e))
+                    ZStack {
+                        Dot(state: st, seed: "demo-b", change: c)
+                        ChangeRings(change: c)
+                    }
+                }
+            }
         }
-    }.padding(20).background(Color(white: 0.2))
-    write(strip, "states-dark")
-    // Anime: 4 sessioni diverse per stato, e 6 istanti di una sessione al lavoro.
-    let seeds = ["demo-a", "demo-b", "demo-c", "demo-d"]
+    }.padding(60).background(wall)
+    write(moments, "moments")
+    // Clic per gioco: sfera spenta che si sveglia, e sfera al lavoro, in istanti dopo il clic.
+    let pokes = VStack(alignment: .leading, spacing: 30) {
+        ForEach([SState?.none, .working], id: \.self) { st in
+            HStack(spacing: 44) {
+                ForEach([99, 0.04, 0.1, 0.2, 0.4, 0.9], id: \.self) { e in
+                    Dot(state: st, seed: "empty", at: 100, poke: Date().addingTimeInterval(-e), wake: .done)
+                }
+            }
+        }
+    }.padding(60).background(wall)
+    write(pokes, "pokes")
     let souls = VStack(alignment: .leading, spacing: 14) {
         ForEach([SState.working, .waiting, .done, .error], id: \.self) { st in
             HStack(spacing: 14) {
-                ForEach(seeds, id: \.self) { sd in Sphere(state: st, seed: sd, at: 100).frame(width: 64, height: 64) }
-                Text(st.label).font(.system(size: 11)).foregroundStyle(.white.opacity(0.6))
+                ForEach(["demo-a", "demo-b", "demo-c", "demo-d"], id: \.self) { sd in Sphere(state: st, seed: sd, at: 100).frame(width: 64, height: 64) }
+                label(st.label)
             }
-        }
-        HStack(spacing: 14) {
-            ForEach(0..<6) { i in Sphere(state: .working, seed: "demo-c", at: 100 + Double(i) * 0.25).frame(width: 64, height: 64) }
         }
     }.padding(20).background(Color(white: 0.07))
     write(souls, "souls")
-    write(strip.background(Color(white: 0.95)).environment(\.colorScheme, .light), "states")
 }
 
-/// L'icona dell'app: la stessa sfera, su una tessera scura come le icone del Mac.
+/// L'icona dell'app: solo la gemma, niente anello. Tre fondi da provare (variant 0, 1, 2).
 struct AppIcon: View {
     var state: SState = .working
     var seed: String = "Claude Sessions"
     var at: Double = 100
+    var variant: Int = 1
     var body: some View {
         let tile = RoundedRectangle(cornerRadius: 186, style: .continuous)
+        let size: CGFloat = variant == 0 ? 560 : 520
         ZStack {
-            tile.fill(LinearGradient(colors: [Color(red: 0.13, green: 0.13, blue: 0.16), Color(red: 0.035, green: 0.035, blue: 0.045)],
-                                     startPoint: .top, endPoint: .bottom))
-            // alone di luce attorno alla sfera
-            Circle().fill(RadialGradient(colors: [state.palette.light.opacity(0.45), .clear],
-                                         center: .center, startRadius: 150, endRadius: 400))
-                .hueRotation(.degrees(Soul(seed).hue))
-            Sphere(state: state, seed: seed, at: at).frame(width: 520, height: 520)
-            tile.strokeBorder(LinearGradient(colors: [.white.opacity(0.22), .white.opacity(0.04)],
+            switch variant {
+            case 0:   // nero profondo, la gemma che si illumina da sola
+                tile.fill(Color(red: 0.02, green: 0.02, blue: 0.03))
+            case 2:   // latte iridescente, chiaro
+                tile.fill(LinearGradient(colors: [Color(red: 0.96, green: 0.95, blue: 1.0), Color(red: 0.84, green: 0.86, blue: 0.97)],
+                                         startPoint: .top, endPoint: .bottom))
+                Circle().fill(RadialGradient(colors: [Color(red: 1, green: 0.75, blue: 0.92).opacity(0.5), .clear],
+                                             center: .center, startRadius: 0, endRadius: 360)).offset(x: -160, y: 200)
+                Circle().fill(RadialGradient(colors: [Color(red: 0.6, green: 0.9, blue: 1).opacity(0.55), .clear],
+                                             center: .center, startRadius: 0, endRadius: 360)).offset(x: 180, y: -200)
+            default:  // indaco notte, come la prima versione
+                tile.fill(RadialGradient(colors: [Color(red: 0.2, green: 0.17, blue: 0.36), Color(red: 0.05, green: 0.045, blue: 0.09)],
+                                         center: .init(x: 0.5, y: 0.42), startRadius: 40, endRadius: 560))
+            }
+            // bagliore colorato: la luce della gemma che si spande intorno
+            Sphere(state: state, seed: seed, at: at).frame(width: size, height: size)
+                .scaleEffect(1.12).blur(radius: 60).opacity(variant == 2 ? 0.55 : 0.75)
+            // ombra sotto
+            Ellipse().fill(.black.opacity(variant == 2 ? 0.22 : 0.5)).frame(width: size * 0.8, height: size * 0.2)
+                .blur(radius: 24).offset(y: size * 0.5)
+            Sphere(state: state, seed: seed, at: at).frame(width: size, height: size)
+            tile.fill(LinearGradient(colors: [.white.opacity(variant == 2 ? 0.25 : 0.06), .clear], startPoint: .top, endPoint: .center))
+            tile.strokeBorder(LinearGradient(colors: [.white.opacity(variant == 2 ? 0.7 : 0.2), .white.opacity(variant == 2 ? 0.2 : 0.03)],
                                              startPoint: .top, endPoint: .bottom), lineWidth: 3)
         }
         .frame(width: 824, height: 824)
@@ -1073,7 +1808,8 @@ if let out = ProcessInfo.processInfo.environment["CS_ICON"] {
     MainActor.assumeIsolated {
         let r = ImageRenderer(content: AppIcon(state: SState(rawValue: env["CS_ICON_STATE"] ?? "") ?? .working,
                                                seed: env["CS_ICON_SEED"] ?? "Claude Sessions",
-                                               at: Double(env["CS_ICON_AT"] ?? "") ?? 100))
+                                               at: Double(env["CS_ICON_AT"] ?? "") ?? 100,
+                                               variant: Int(env["CS_ICON_VARIANT"] ?? "") ?? 1))
         r.scale = 1
         if let cg = r.cgImage, let png = NSBitmapImageRep(cgImage: cg).representation(using: .png, properties: [:]) {
             try? png.write(to: URL(fileURLWithPath: out))
