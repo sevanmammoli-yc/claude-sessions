@@ -1,0 +1,84 @@
+<!DOCTYPE html>
+<html lang="it">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Iride</title>
+<meta name="claude:search" content="Landing page di Iride, un'app per Mac che mostra con una piccola sfera lo stato di tutte le sessioni di Claude Code. Pagina bianca e ariosa con il pannello vero dell'app al centro, una demo che si riproduce da sola e una sfera da trascinare negli angoli di un finto schermo. Simile alle pagine prodotto di app come Wabi.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Newsreader:opsz,wght@6..72,400&family=Geist:wght@400;500;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+
+<nav class="nav">
+  <a class="logo" href="#top" aria-label="Iride"><cs-sphere state="working" seed="logo"></cs-sphere><span>iride</span></a>
+  <a class="btn sm" href="https://github.com/sevanmammoli-yc/claude-sessions/releases/latest/download/Claude-Sessions.zip">Scarica</a>
+</nav>
+
+<main id="top">
+  <section class="hero">
+    <h1>Tutte le tue sessioni,<br> sempre sott’occhio</h1>
+    <p>Una sfera sul tuo Mac guarda le sessioni di Claude Code al posto tuo e cambia colore quando una ha bisogno di te.</p>
+    <div class="ctas">
+      <a class="btn" href="https://github.com/sevanmammoli-yc/claude-sessions/releases/latest/download/Claude-Sessions.zip">
+        <svg viewBox="0 0 17 20" aria-hidden="true"><path d="M14.1 10.6c0-2.6 2.1-3.8 2.2-3.9-1.2-1.8-3.1-2-3.8-2-1.6-.2-3.1.9-3.9.9-.8 0-2-.9-3.3-.9-1.7 0-3.3 1-4.2 2.5-1.8 3.1-.5 7.7 1.3 10.2.8 1.2 1.8 2.6 3.2 2.5 1.3 0 1.8-.8 3.3-.8s2 .8 3.3.8c1.4 0 2.3-1.2 3.1-2.5 1-1.4 1.4-2.8 1.4-2.9-.1 0-2.6-1-2.6-3.9ZM11.5 3c.7-.9 1.2-2 1.1-3.2-1 0-2.3.7-3 1.6-.7.8-1.2 2-1.1 3.1 1.1.1 2.3-.6 3-1.5Z"/></svg>
+        Scarica per Mac
+      </a>
+      <a class="btn" href="https://github.com/sevanmammoli-yc/claude-sessions">
+        <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 0a8 8 0 0 0-2.5 15.6c.4 0 .5-.2.5-.4v-1.5c-2.2.5-2.7-1-2.7-1-.4-.9-.9-1.2-.9-1.2-.7-.5.1-.5.1-.5.8.1 1.2.8 1.2.8.7 1.3 1.9.9 2.3.7.1-.5.3-.9.5-1.1-1.8-.2-3.6-.9-3.6-4 0-.9.3-1.6.8-2.1-.1-.2-.4-1 .1-2.1 0 0 .7-.2 2.2.8a7.5 7.5 0 0 1 4 0c1.5-1 2.2-.8 2.2-.8.4 1.1.2 1.9.1 2.1.5.6.8 1.3.8 2.1 0 3.1-1.9 3.7-3.6 3.9.3.3.5.8.5 1.5v2.2c0 .2.1.5.6.4A8 8 0 0 0 8 0Z"/></svg>
+        Codice su GitHub
+      </a>
+    </div>
+    <div class="stage" id="stage">
+      <div class="ghost l" id="ghostL"></div>
+      <div class="ghost r" id="ghostR"></div>
+      <div class="main" id="heroPanel"></div>
+    </div>
+  </section>
+
+  <section class="sec">
+    <h2>Ti chiama solo quando serve</h2>
+    <p>Lanci il lavoro e torni al tuo. Quando una sessione ti aspetta, la sfera lo dice. Un clic e sei lì.</p>
+    <div class="tabs" id="tabs" role="tablist"></div>
+    <div class="demo-wrap">
+      <div class="screen" id="demo"><div class="inner" id="demoInner"></div></div>
+      <div class="ctl">
+        <button id="replay" aria-label="Ricomincia"><svg viewBox="0 0 16 16"><path d="M3.2 6.2A5 5 0 1 1 3 9.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/><path d="M2.6 2.8v3.6h3.6" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+        <button id="pause" aria-label="Pausa"><svg viewBox="0 0 16 16"><path class="p" d="M5.5 3.5v9M10.5 3.5v9" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/><path class="g" d="M5 3.2v9.6l8-4.8z" fill="currentColor"/></svg></button>
+      </div>
+    </div>
+  </section>
+
+  <section class="sec">
+    <h2>Mettila dove vuoi</h2>
+    <p>Trascinala in un punto qualsiasi dello schermo. Se la lanci verso un angolo, si aggancia da sola.</p>
+    <div class="screen free" id="drag"></div>
+  </section>
+
+  <section class="end">
+    <h2>Torna a lavorare</h2>
+    <p>Gratis e open source, per macOS 14 e successivi.</p>
+    <div class="ctas">
+      <a class="btn" href="https://github.com/sevanmammoli-yc/claude-sessions/releases/latest/download/Claude-Sessions.zip">
+        <svg viewBox="0 0 17 20" aria-hidden="true"><path d="M14.1 10.6c0-2.6 2.1-3.8 2.2-3.9-1.2-1.8-3.1-2-3.8-2-1.6-.2-3.1.9-3.9.9-.8 0-2-.9-3.3-.9-1.7 0-3.3 1-4.2 2.5-1.8 3.1-.5 7.7 1.3 10.2.8 1.2 1.8 2.6 3.2 2.5 1.3 0 1.8-.8 3.3-.8s2 .8 3.3.8c1.4 0 2.3-1.2 3.1-2.5 1-1.4 1.4-2.8 1.4-2.9-.1 0-2.6-1-2.6-3.9ZM11.5 3c.7-.9 1.2-2 1.1-3.2-1 0-2.3.7-3 1.6-.7.8-1.2 2-1.1 3.1 1.1.1 2.3-.6 3-1.5Z"/></svg>
+        Scarica per Mac
+      </a>
+      <a class="btn" href="https://github.com/sevanmammoli-yc/claude-sessions">
+        <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 0a8 8 0 0 0-2.5 15.6c.4 0 .5-.2.5-.4v-1.5c-2.2.5-2.7-1-2.7-1-.4-.9-.9-1.2-.9-1.2-.7-.5.1-.5.1-.5.8.1 1.2.8 1.2.8.7 1.3 1.9.9 2.3.7.1-.5.3-.9.5-1.1-1.8-.2-3.6-.9-3.6-4 0-.9.3-1.6.8-2.1-.1-.2-.4-1 .1-2.1 0 0 .7-.2 2.2.8a7.5 7.5 0 0 1 4 0c1.5-1 2.2-.8 2.2-.8.4 1.1.2 1.9.1 2.1.5.6.8 1.3.8 2.1 0 3.1-1.9 3.7-3.6 3.9.3.3.5.8.5 1.5v2.2c0 .2.1.5.6.4A8 8 0 0 0 8 0Z"/></svg>
+        Codice su GitHub
+      </a>
+    </div>
+  </section>
+</main>
+
+<footer>
+  <span>Funziona con Claude Code. Progetto indipendente, non affiliato ad Anthropic.</span>
+  <a href="https://github.com/sevanmammoli-yc/claude-sessions">GitHub</a>
+</footer>
+
+<script src="kit/sphere.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
