@@ -1072,7 +1072,7 @@ struct OverlayView: View {
             let n = all.filter { $0.state == st }.count
             return n > 0 ? (st, n) : nil
         }
-        let compact = groups.count >= 3
+        let compact = groups.count >= 2   // con un solo stato la parola aiuta; con più stati basta il colore
         return HStack(spacing: compact ? 11 : 12) {
             if groups.isEmpty {
                 Text("Nessuna sessione")
@@ -1311,6 +1311,77 @@ enum HookSetup {
     }
 }
 
+// MARK: - Segnaposto per l'aggancio
+
+/// Mentre trascini la sfera, sullo schermo compaiono dei piccoli cerchi dove la puoi appoggiare.
+/// Quello a cui ti avvicini si accende: lasciandola lì, ci scivola dentro.
+final class SnapModel: ObservableObject {
+    @Published var points: [CGPoint] = []
+    @Published var active: Int?
+    @Published var shown = false
+}
+
+struct SnapGuideView: View {
+    @ObservedObject var m: SnapModel
+    var body: some View {
+        ZStack(alignment: .topLeading) {
+            Color.clear
+            ForEach(Array(m.points.enumerated()), id: \.offset) { i, p in
+                let on = m.active == i
+                ZStack {
+                    Circle().fill(.black.opacity(0.28)).blur(radius: 8)
+                    Circle().fill(.white.opacity(on ? 0.16 : 0.07))
+                    Circle().strokeBorder(.white.opacity(on ? 0.75 : 0.3),
+                                          style: StrokeStyle(lineWidth: on ? 1.5 : 1, dash: on ? [] : [3, 3.5]))
+                }
+                .frame(width: L.dot, height: L.dot)
+                .scaleEffect(m.shown ? (on ? 1.12 : 1) : 0.5)
+                .opacity(m.shown ? 1 : 0)
+                .animation(.spring(response: 0.34, dampingFraction: 0.78).delay(m.shown ? Double(i) * 0.03 : 0), value: m.shown)
+                .animation(.spring(response: 0.26, dampingFraction: 0.7), value: on)
+                .position(p)
+            }
+        }
+        .ignoresSafeArea()
+        .allowsHitTesting(false)
+    }
+}
+
+final class SnapGuide {
+    let m = SnapModel()
+    private let win: NSPanel
+
+    init() {
+        win = NSPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        win.isOpaque = false
+        win.backgroundColor = .clear
+        win.hasShadow = false
+        win.ignoresMouseEvents = true
+        win.level = .statusBar
+        win.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
+        win.contentView = NSHostingView(rootView: SnapGuideView(m: m))
+    }
+
+    /// Mostra i punti (in coordinate schermo) sotto la finestra della sfera.
+    func show(on screen: NSScreen, anchors: [NSPoint], active: Int?, below other: NSWindow) {
+        let f = screen.frame
+        if win.frame != f { win.setFrame(f, display: false) }
+        let pts = anchors.map { CGPoint(x: $0.x - f.minX, y: f.maxY - $0.y) }
+        if m.points != pts { m.points = pts }
+        if m.active != active { m.active = active }
+        if !win.isVisible { win.order(.below, relativeTo: other.windowNumber) }
+        if !m.shown { DispatchQueue.main.async { self.m.shown = true } }
+    }
+
+    func hide() {
+        m.shown = false
+        m.active = nil
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+            if self?.m.shown == false { self?.win.orderOut(nil) }
+        }
+    }
+}
+
 // MARK: - Aggiornamenti automatici
 
 /// Ogni 6 ore guarda su GitHub se c'è una versione più nuova. Se c'è, la scarica e la
@@ -1450,6 +1521,8 @@ final class Controller: NSObject {
     private var waitForExit = false      // dopo uno spostamento non si apre finché non esci
     private var dragOffset = NSPoint.zero   // centro del pallino rispetto all'origine della finestra
     private var snappedTo: Int?
+    private let guide = SnapGuide()
+    private var glide: Timer?
     private var updater: Updater?
     private let forceExpanded = ProcessInfo.processInfo.environment["CS_FORCE_EXPANDED"] == "1"
 
@@ -1532,26 +1605,56 @@ final class Controller: NSObject {
         ui.summoned = false
         ui.expanded = false
         snappedTo = nil
+        glide?.invalidate(); glide = nil
         let r = contentRect(), f = panel.frame
         dragOffset = NSPoint(x: r.midX - f.minX, y: r.midY - f.minY)
+        _ = snap(f.origin)   // fa comparire subito i segnaposto
     }
 
-    /// Punti d'appoggio: i 4 angoli e il centro del bordo in alto e in basso. Vicino a uno,
-    /// la sfera ci si attacca come a una calamita; altrove resta dove la lasci.
-    private func snap(_ origin: NSPoint) -> NSPoint {
-        let c = NSPoint(x: origin.x + dragOffset.x, y: origin.y + dragOffset.y)
-        guard let vf = (NSScreen.screens.first { $0.frame.contains(c) } ?? NSScreen.main)?.visibleFrame else { return origin }
+    /// I punti d'appoggio di uno schermo, come centro della sfera.
+    private func anchors(_ vf: NSRect) -> [NSPoint] {
         let h = L.dot / 2
         let left = vf.minX + 14 + h, right = vf.maxX - 14 - h, top = vf.maxY - 10 - h, bottom = vf.minY + 12 + h
-        let anchors = [NSPoint(x: right, y: top), NSPoint(x: right, y: bottom), NSPoint(x: left, y: top),
-                       NSPoint(x: left, y: bottom), NSPoint(x: vf.midX, y: top), NSPoint(x: vf.midX, y: bottom)]
-        let best = anchors.enumerated().min { hypot($0.1.x - c.x, $0.1.y - c.y) < hypot($1.1.x - c.x, $1.1.y - c.y) }!
-        guard hypot(best.1.x - c.x, best.1.y - c.y) < 56 else { snappedTo = nil; return origin }
-        if snappedTo != best.0 {   // appena si aggancia: un piccolo scatto sul trackpad
-            snappedTo = best.0
-            NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now)
+        return [NSPoint(x: right, y: top), NSPoint(x: right, y: bottom), NSPoint(x: left, y: top),
+                NSPoint(x: left, y: bottom), NSPoint(x: vf.midX, y: top), NSPoint(x: vf.midX, y: bottom)]
+    }
+
+    /// Punti d'appoggio: i 4 angoli e il centro del bordo in alto e in basso, mostrati come
+    /// segnaposto mentre trascini. Vicino a uno, la sfera ne sente appena l'attrazione e il
+    /// segnaposto si accende; lasciandola lì, ci scivola dentro. Altrove resta dove la lasci.
+    private func snap(_ origin: NSPoint) -> NSPoint {
+        let c = NSPoint(x: origin.x + dragOffset.x, y: origin.y + dragOffset.y)
+        guard let screen = NSScreen.screens.first(where: { $0.frame.contains(c) }) ?? NSScreen.main else { return origin }
+        let pts = anchors(screen.visibleFrame)
+        let best = pts.enumerated().min { hypot($0.1.x - c.x, $0.1.y - c.y) < hypot($1.1.x - c.x, $1.1.y - c.y) }!
+        let d = hypot(best.1.x - c.x, best.1.y - c.y)
+        let reach: CGFloat = 90
+        let near = d < reach ? best.0 : nil
+        if near != snappedTo {
+            snappedTo = near
+            if near != nil { NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now) }
         }
-        return NSPoint(x: best.1.x - dragOffset.x, y: best.1.y - dragOffset.y)
+        guide.show(on: screen, anchors: pts, active: near, below: panel)
+        guard near != nil else { return origin }
+        // Attrazione morbida: più sei vicino, più ti tira, ma senza strappi.
+        let k = 1 - d / reach
+        let pull = 0.35 * k * k
+        return NSPoint(x: origin.x + (best.1.x - c.x) * pull, y: origin.y + (best.1.y - c.y) * pull)
+    }
+
+    /// Fa scivolare la finestra fino a un punto, rallentando alla fine.
+    private func slide(to target: NSPoint, done: @escaping () -> Void) {
+        let from = panel.frame.origin, start = Date(), dur = 0.42
+        glide?.invalidate()
+        let t = Timer(timeInterval: 1.0 / 120.0, repeats: true) { [weak self] tm in
+            guard let self else { tm.invalidate(); return }
+            let u = min(1, Date().timeIntervalSince(start) / dur)
+            let e = 1 - pow(1 - u, 4)   // parte svelta e si posa piano
+            self.panel.setFrameOrigin(NSPoint(x: from.x + (target.x - from.x) * e, y: from.y + (target.y - from.y) * e))
+            if u >= 1 { tm.invalidate(); self.glide = nil; done() }
+        }
+        RunLoop.main.add(t, forMode: .common)
+        glide = t
     }
 
     private func act(_ a: OverlayAction) {
@@ -1586,9 +1689,21 @@ final class Controller: NSObject {
     }
 
     private func dragEnded() {
-        dragging = false
         waitForExit = true
-        snapAfterDrag()
+        guide.hide()
+        let r = contentRect()
+        let c = NSPoint(x: r.midX, y: r.midY)
+        if snappedTo != nil, let screen = NSScreen.screens.first(where: { $0.frame.contains(c) }) ?? NSScreen.main {
+            let a = anchors(screen.visibleFrame)[snappedTo!]
+            slide(to: NSPoint(x: a.x - dragOffset.x, y: a.y - dragOffset.y)) { [weak self] in
+                self?.dragging = false
+                self?.snapAfterDrag()
+            }
+        } else {
+            dragging = false
+            snapAfterDrag()
+        }
+        snappedTo = nil
     }
 
     private func open(_ s: Session) {
