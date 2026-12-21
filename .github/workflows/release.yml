@@ -11,7 +11,10 @@ permissions:
 
 jobs:
   build:
-    runs-on: macos-latest
+    # I Mac Apple Silicon di GitHub sono spesso pieni (0.3.0, 0.3.1 e 0.4.0 sono rimaste in coda e annullate):
+    # quelli Intel sono più liberi e compilano comunque l'app per entrambi i processori.
+    runs-on: macos-26-intel
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - name: Compila
