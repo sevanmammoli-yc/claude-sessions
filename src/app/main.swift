@@ -10,7 +10,7 @@ enum SState: String {
     case working, waiting, done, error
 
     var rank: Int {
-        switch self { case .waiting: 0; case .error: 1; case .working: 2; case .done: 3 }
+        switch self { case .waiting: 0; case .error: 1; case .done: 2; case .working: 3 }   // al lavoro in fondo: non ti chiede niente
     }
     var label: String {
         switch self {
@@ -47,6 +47,429 @@ struct Session: Identifiable, Equatable {
     var term: String?
     var host: String?          // id della sessione nell'app Claude (local_…)
     var file: URL
+    var asks = false           // finita con una domanda per te (si mostra come "ti aspetta")
+}
+
+/// Una sessione da riprendere: l'hai vista, ma il lavoro sembra rimasto a metà.
+/// `why` dice perché è nella lista, così puoi fidarti (o toglierla).
+struct Recent: Identifiable, Equatable {
+    enum Why: Equatable {
+        case question(String)   // Claude ti ha chiesto qualcosa e non hai risposto
+        case interrupted        // hai scritto (o l'hai fermata) e Claude non ha risposto
+        case unsaved(Int)       // file modificati da questa sessione, non ancora salvati su git
+        case today              // ci hai lavorato parecchio oggi
+        var strong: Bool { if case .today = self { return false }; return true }
+    }
+    let id: String              // local_… (app Claude) oppure id della chat (Terminale)
+    var title: String
+    var project: String?
+    var why: Why
+    var at: Date                // l'ultima volta che ci avete lavorato
+    var cwd: String?
+    var desktop: Bool
+    var debug = ""
+}
+
+// MARK: - Lettura delle chat
+
+/// Quello che serve sapere di una chat per capire se è rimasta a metà.
+struct ChatFacts {
+    var userMsgs = 0              // messaggi scritti da te
+    var userChars = 0             // quanto hai scritto (un prompt lungo vale quanto tanti messaggi)
+    var actions = 0               // azioni di Claude (strumenti usati)
+    var lastUserAt: Date?
+    var lastClaudeAt: Date?
+    var question: String?         // domanda lasciata a fine turno, ancora senza risposta
+    var interrupted = false       // l'ultima parola è tua e Claude non ha risposto
+    var edited: [String: Date] = [:]   // file modificati da Claude → quando
+    var entry: String?            // claude-desktop, cli, sdk-…
+    var cwd: String?
+    var title: String?            // titolo dato alla chat
+    var firstPrompt: String?
+}
+
+/// Legge i transcript (.jsonl) un pezzo alla volta: rilegge solo le righe nuove.
+final class ChatReader {
+    private struct Cached {
+        var offset: UInt64 = 0
+        var size: UInt64 = 0
+        var facts = ChatFacts()
+        var turnAsk: String?          // domanda del riquadro "next step" nel turno in corso
+        var turnWrapped = false       // il turno si è chiuso col riquadro "next step"
+        var lastText: String?
+    }
+    private var cache: [String: Cached] = [:]
+    /// Se impostato, una chat mai letta si legge solo dalla coda (quanti byte): basta per la
+    /// domanda a fine turno, non per i conteggi. Così la lista resta svelta anche con chat enormi.
+    private let tail: UInt64?
+    init(tail: UInt64? = nil) { self.tail = tail }
+
+    func facts(_ path: String) -> ChatFacts? {
+        guard let size = (try? FileManager.default.attributesOfItem(atPath: path)[.size] as? NSNumber)?.uint64Value else {
+            cache[path] = nil; return nil
+        }
+        var c = cache[path] ?? Cached()
+        if size < c.offset { c = Cached() }           // riscritto da capo
+        if size == c.size { return c.facts }
+        guard let h = FileHandle(forReadingAtPath: path) else { return nil }
+        defer { try? h.close() }
+        var skipPartial = false
+        if c.offset == 0, let tail, size > tail { c.offset = size - tail; skipPartial = true }
+        try? h.seek(toOffset: c.offset)
+        // A pezzi da 4 MB: alcune chat (con immagini) superano i 20 MB.
+        var buffer = Data()
+        while true {
+            let piece: Data? = autoreleasepool { try? h.read(upToCount: 4 << 20) }
+            guard let piece, !piece.isEmpty else { break }
+            buffer.append(piece)
+            if skipPartial {                                  // la prima riga è a metà
+                guard let nl = buffer.firstIndex(of: 0x0A) else { continue }
+                c.offset += UInt64(nl - buffer.startIndex + 1)
+                buffer = Data(buffer[(nl + 1)...])
+                skipPartial = false
+            }
+            // Solo righe complete: l'ultima potrebbe essere ancora in scrittura.
+            guard let lastNL = buffer.lastIndex(of: 0x0A) else { continue }
+            let lines = buffer[buffer.startIndex...lastNL]
+            autoreleasepool {
+                for line in lines.split(separator: 0x0A) {
+                    guard let e = (try? JSONSerialization.jsonObject(with: Data(line))) as? [String: Any] else { continue }
+                    Self.apply(e, to: &c)
+                }
+            }
+            c.offset += UInt64(lines.count)
+            buffer = Data(buffer[(lastNL + 1)...])
+        }
+        c.size = c.offset + UInt64(buffer.count) == size ? size : c.offset
+        cache[path] = c
+        return c.facts
+    }
+
+    static let iso: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter(); f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]; return f
+    }()
+    /// Blocchi che l'app o Claude Code aggiungono ai messaggi: non li hai scritti tu.
+    private static let systemTags = try! NSRegularExpression(
+        pattern: "<(system-reminder|task-notification|artifact-[a-z-]+|side-sessions-event|ci-monitor-event|command-[a-z-]+|local-command-[a-z-]+|user-prompt-submit-hook|bash-[a-z-]+)\\b[^>]*>[\\s\\S]*?</\\1>")
+    private static let editTools: Set<String> = ["Edit", "Write", "MultiEdit", "NotebookEdit"]
+
+    /// Il testo che hai scritto tu (nil se il messaggio è di sistema o il risultato di uno strumento).
+    static func userText(_ e: [String: Any]) -> String? {
+        guard e["type"] as? String == "user", e["isMeta"] as? Bool != true, e["isCompactSummary"] as? Bool != true,
+              let m = e["message"] as? [String: Any] else { return nil }
+        var parts: [String] = []
+        var image = false
+        if let s = m["content"] as? String { parts = [s] }
+        else if let a = m["content"] as? [[String: Any]] {
+            for b in a {
+                switch b["type"] as? String {
+                case "text": parts.append(b["text"] as? String ?? "")
+                case "image": image = true
+                default: break
+                }
+            }
+        }
+        var t = parts.joined(separator: "\n")
+        t = systemTags.stringByReplacingMatches(in: t, range: NSRange(t.startIndex..., in: t), withTemplate: "")
+        t = t.trimmingCharacters(in: .whitespacesAndNewlines)
+        if t.hasPrefix("Caveat:") { return nil }
+        if t.isEmpty { return image ? "" : nil }
+        return t
+    }
+
+    /// L'ultima riga del messaggio, se è una domanda: "Faccio commit e pubblico la 0.4.0?".
+    static func trailingQuestion(_ text: String) -> String? {
+        guard let line = text.split(whereSeparator: \.isNewline).last?
+                .trimmingCharacters(in: .whitespaces), line.hasSuffix("?") else { return nil }
+        return clean(line)
+    }
+
+    static func clean(_ s: String) -> String {
+        var t = s.replacingOccurrences(of: "**", with: "").replacingOccurrences(of: "`", with: "")
+        t = t.replacingOccurrences(of: "^[-*>#\\s]+", with: "", options: .regularExpression)
+        t = t.replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
+        return t.trimmingCharacters(in: .whitespaces)
+    }
+
+    private static func apply(_ e: [String: Any], to c: inout Cached) {
+        let ts = (e["timestamp"] as? String).flatMap { iso.date(from: $0) }
+        if c.facts.entry == nil, let v = e["entrypoint"] as? String { c.facts.entry = v }
+        if let v = e["cwd"] as? String { c.facts.cwd = v }
+        switch e["type"] as? String {
+        case "custom-title":
+            if let t = e["customTitle"] as? String, !t.isEmpty { c.facts.title = t }
+        case "user":
+            guard let t = userText(e) else { return }
+            if t.hasPrefix("[Request interrupted") {
+                // L'hai fermata tu: niente domanda in sospeso, ma il lavoro si è interrotto.
+                c.facts.interrupted = true; c.facts.question = nil
+                c.turnAsk = nil; c.turnWrapped = false; c.lastText = nil
+                return
+            }
+            c.facts.userMsgs += 1
+            c.facts.userChars += t.count
+            if let ts { c.facts.lastUserAt = ts }
+            if c.facts.firstPrompt == nil, !t.isEmpty { c.facts.firstPrompt = String(clean(t).prefix(70)) }
+            c.facts.question = nil
+            c.facts.interrupted = true          // finché Claude non risponde
+            c.turnAsk = nil; c.turnWrapped = false; c.lastText = nil
+        case "assistant":
+            guard let m = e["message"] as? [String: Any], let blocks = m["content"] as? [[String: Any]] else { return }
+            for b in blocks {
+                switch b["type"] as? String {
+                case "tool_use":
+                    c.facts.actions += 1
+                    let name = (b["name"] as? String ?? "").components(separatedBy: "__").last ?? ""
+                    let input = b["input"] as? [String: Any] ?? [:]
+                    if name == "wrap_up" {
+                        c.turnWrapped = true
+                        let ask = (input["ask"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                        c.turnAsk = ask.isEmpty ? nil : clean(ask)
+                    } else if editTools.contains(name),
+                              let p = input["file_path"] as? String ?? input["notebook_path"] as? String {
+                        c.facts.edited[p] = ts ?? Date()
+                    }
+                case "text":
+                    let t = (b["text"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !t.isEmpty {
+                        c.lastText = t
+                        c.facts.interrupted = false
+                        if let ts { c.facts.lastClaudeAt = ts }
+                    }
+                default: break
+                }
+            }
+            // Nell'app Claude il riquadro "next step" dice se c'è una decisione da prendere:
+            // se c'è, è quella la domanda; se il turno si è chiuso senza, nessuna domanda.
+            // Altrove (Terminale) conta l'ultima riga che finisce con "?".
+            if let a = c.turnAsk { c.facts.question = a }
+            else if c.turnWrapped { c.facts.question = nil }
+            else { c.facts.question = c.lastText.flatMap(trailingQuestion) }
+        default: break
+        }
+    }
+}
+
+// MARK: - File non salvati su git
+
+/// Quali file di un repository hanno modifiche non salvate (con una memoria di 20 secondi).
+final class GitDirty {
+    private var roots: [String: String] = [:]          // cartella → radice del repository ("" se nessuna)
+    private var status: [String: (Date, Set<String>)] = [:]
+    /// Mai /usr/bin/git: se mancano gli strumenti per sviluppatori, macOS proporrebbe di installarli.
+    private let git: String? = ["/Library/Developer/CommandLineTools/usr/bin/git",
+                                "/Applications/Xcode.app/Contents/Developer/usr/bin/git",
+                                "/opt/homebrew/bin/git", "/usr/local/bin/git"]
+        .first { FileManager.default.isExecutableFile(atPath: $0) }
+
+    func root(of file: String) -> String? {
+        let dir = (file as NSString).deletingLastPathComponent
+        if let r = roots[dir] { return r.isEmpty ? nil : r }
+        var d = dir
+        var found = ""
+        while d.count > 1 {
+            if FileManager.default.fileExists(atPath: d + "/.git") { found = d; break }
+            d = (d as NSString).deletingLastPathComponent
+        }
+        roots[dir] = found
+        return found.isEmpty ? nil : found
+    }
+
+    func dirty(_ root: String) -> Set<String> {
+        if let s = status[root], Date().timeIntervalSince(s.0) < 20 { return s.1 }
+        var out: Set<String> = []
+        if let git {
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: git)
+            p.arguments = ["-C", root, "status", "--porcelain=v1", "-z", "--untracked-files=all"]
+            let pipe = Pipe()
+            p.standardOutput = pipe
+            p.standardError = FileHandle.nullDevice
+            if (try? p.run()) != nil {
+                let data = pipe.fileHandleForReading.readDataToEndOfFile()
+                p.waitUntilExit()
+                var skip = false
+                for tok in data.split(separator: 0) {
+                    if skip { skip = false; continue }
+                    guard tok.count > 3, let s = String(data: Data(tok), encoding: .utf8) else { continue }
+                    let xy = s.prefix(2)
+                    out.insert(root + "/" + s.dropFirst(3))
+                    if xy.contains("R") || xy.contains("C") { skip = true }   // segue il vecchio nome
+                }
+            }
+        }
+        status[root] = (Date(), out)
+        return out
+    }
+
+    /// Quanti dei file modificati da una sessione sono ancora da salvare. Conta solo i file in cui
+    /// questa sessione è stata l'ultima a mettere mano: se dopo li ha cambiati un'altra, sono suoi.
+    func unsaved(_ edited: [String: Date]) -> Int {
+        var n = 0
+        for (path, at) in edited {
+            guard let r = root(of: path), dirty(r).contains(path) else { continue }
+            let mtime = (try? FileManager.default.attributesOfItem(atPath: path)[.modificationDate] as? Date) ?? at
+            if mtime.timeIntervalSince(at) < 15 { n += 1 }
+        }
+        return n
+    }
+}
+
+// MARK: - Da riprendere
+
+/// Sceglie le sessioni da riprendere. Lavora in sottofondo: legge i dati che l'app Claude tiene
+/// per ogni sessione (titolo, archiviata, quando l'hai aperta) e le chat.
+final class ResumeFinder {
+    private let queue = DispatchQueue(label: "claude-sessions.resume", qos: .utility)
+    private let reader = ChatReader()
+    private let git = GitDirty()
+    private var metaCache: [String: (Date, [String: Any])] = [:]
+    private var busy = false
+    private let appRoot = URL(fileURLWithPath: NSHomeDirectory() + "/Library/Application Support/Claude/claude-code-sessions")
+    private let projects = URL(fileURLWithPath: NSHomeDirectory() + "/.claude/projects")
+
+    static let window: TimeInterval = 3 * 86400          // dopo 3 giorni nessuna sessione è più "da riprendere"
+    static let hiddenKey = "hiddenPending"
+    static let verbose = ProcessInfo.processInfo.environment["CS_PENDING"] != nil
+
+    /// Da quando conta "oggi": dalle 5 del mattino.
+    static func startOfDay(_ now: Date = Date()) -> Date {
+        let cal = Calendar.current
+        let five = cal.date(bySettingHour: 5, minute: 0, second: 0, of: now)!
+        return now >= five ? five : cal.date(byAdding: .day, value: -1, to: five)!
+    }
+
+    /// Ci hai messo impegno: tanti messaggi, un prompt lungo, o tanto lavoro di Claude.
+    static func effort(_ f: ChatFacts) -> Bool { f.userMsgs >= 4 || f.userChars >= 1500 || f.actions >= 100 }
+
+    func refresh(active: Set<String>, done: @escaping ([Recent]) -> Void) {
+        guard !busy else { return }
+        busy = true
+        let hidden = UserDefaults.standard.dictionary(forKey: Self.hiddenKey) as? [String: Double] ?? [:]
+        queue.async { [self] in
+            let out = scan(active: active, hidden: hidden)
+            DispatchQueue.main.async { self.busy = false; done(out) }
+        }
+    }
+
+    /// Subito, sul thread che chiama (per le prove e le anteprime).
+    func scanNow(active: Set<String> = []) -> [Recent] {
+        queue.sync { scan(active: active, hidden: UserDefaults.standard.dictionary(forKey: Self.hiddenKey) as? [String: Double] ?? [:]) }
+    }
+
+    private func files(_ dir: URL, ext: String, since: Date, prefix: String = "") -> [(Date, URL)] {
+        let keys: [URLResourceKey] = [.contentModificationDateKey]
+        return ((try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: keys)) ?? []).compactMap { u in
+            guard u.pathExtension == ext, u.lastPathComponent.hasPrefix(prefix),
+                  let m = try? u.resourceValues(forKeys: Set(keys)).contentModificationDate, m > since else { return nil }
+            return (m, u)
+        }
+    }
+
+    private static let metaKeys = ["sessionId", "isArchived", "title", "cwd", "cliSessionId", "lastAssistantCliSessionId", "lastFocusedAt"]
+    private func meta(_ u: URL, _ m: Date) -> [String: Any]? {
+        if let c = metaCache[u.path], c.0 == m { return c.1 }
+        return autoreleasepool {
+            guard let d = try? Data(contentsOf: u), let o = (try? JSONSerialization.jsonObject(with: d)) as? [String: Any] else { return nil }
+            let small = o.filter { Self.metaKeys.contains($0.key) }   // il resto (snapshot enormi) non serve
+            metaCache[u.path] = (m, small)
+            return small
+        }
+    }
+
+    /// Da dove viene la chat, leggendo solo l'inizio del file (le chat da script non ci interessano).
+    private var entries: [String: String] = [:]
+    private func entry(_ u: URL) -> String {
+        if let e = entries[u.path] { return e }
+        var found = ""
+        if let h = FileHandle(forReadingAtPath: u.path), let d = try? h.read(upToCount: 256 << 10) {
+            try? h.close()
+            let s = String(decoding: d, as: UTF8.self)
+            if let r = s.range(of: "\"entrypoint\":\"([a-z-]+)\"", options: .regularExpression) {
+                found = String(s[r]).components(separatedBy: "\"")[3]
+            }
+        }
+        entries[u.path] = found
+        return found
+    }
+
+    private func scan(active: Set<String>, hidden: [String: Double]) -> [Recent] {
+        let now = Date()
+        let since = now.addingTimeInterval(-Self.window)
+        let fm = FileManager.default
+
+        // Le chat recenti, per id.
+        var transcripts: [String: URL] = [:]
+        for d in (try? fm.contentsOfDirectory(at: projects, includingPropertiesForKeys: nil)) ?? [] {
+            for (_, u) in files(d, ext: "jsonl", since: since) { transcripts[u.deletingPathExtension().lastPathComponent] = u }
+        }
+
+        // Sessioni dell'app Claude.
+        var metas: [[String: Any]] = []
+        for a in (try? fm.contentsOfDirectory(at: appRoot, includingPropertiesForKeys: nil)) ?? [] {
+            for o in (try? fm.contentsOfDirectory(at: a, includingPropertiesForKeys: nil)) ?? [] {
+                for (m, u) in files(o, ext: "json", since: since, prefix: "local_") {
+                    if let x = meta(u, m) { metas.append(x) }
+                }
+            }
+        }
+
+        // Aperture "a raffica": tante sessioni toccate nello stesso istante le tocca l'app, non tu.
+        let focus = metas.compactMap { $0["lastFocusedAt"] as? Double }.filter { $0 > 0 }.sorted()
+        var burst: Set<Double> = []
+        var i = 0
+        while i < focus.count {
+            var j = i
+            while j + 1 < focus.count, focus[j + 1] - focus[j] < 3000 { j += 1 }
+            if j - i + 1 >= 3 { for k in i...j { burst.insert(focus[k]) } }
+            i = j + 1
+        }
+
+        var out: [Recent] = []
+        var seenChats: Set<String> = []
+        func consider(id: String, chat: String?, facts f: ChatFacts, title: String, cwd: String?, opened: Date?, desktop: Bool) {
+            guard !active.contains(id), !(chat.map(active.contains) ?? false) else { return }
+            let last = [f.lastUserAt, f.lastClaudeAt, opened].compactMap { $0 }.max() ?? .distantPast
+            guard now.timeIntervalSince(last) < Self.window else { return }
+            if let h = hidden[id], h >= last.timeIntervalSince1970 { return }   // tolta: torna solo se ci lavori ancora
+            // Oggi conta tutto; dai giorni prima restano solo le sessioni in cui ci hai messo impegno
+            // (una domandina di ieri non è lavoro dimenticato).
+            let today = last >= Self.startOfDay(now)
+            let effort = Self.effort(f)
+            guard today || effort else { return }
+            let why: Recent.Why
+            if let q = f.question { why = .question(q) }
+            else if f.interrupted && f.userMsgs > 0 { why = .interrupted }
+            else if case let n = git.unsaved(f.edited), n > 0 { why = .unsaved(n) }
+            else if effort && today { why = .today }
+            else { return }
+            var project = cwd.map { URL(fileURLWithPath: $0).lastPathComponent }
+            if let p = project, p.hasPrefix("scratch-") || p == NSUserName() { project = nil }
+            out.append(Recent(id: id, title: title, project: project, why: why, at: last, cwd: cwd, desktop: desktop,
+                              debug: Self.verbose ? "msg \(f.userMsgs) car \(f.userChars) azioni \(f.actions)" : ""))
+        }
+
+        for m in metas {
+            guard m["isArchived"] as? Bool != true, let id = m["sessionId"] as? String else { continue }
+            let chats = [m["lastAssistantCliSessionId"] as? String, m["cliSessionId"] as? String].compactMap { $0 }
+            chats.forEach { seenChats.insert($0) }
+            guard let chat = chats.first(where: { transcripts[$0] != nil }),
+                  let f = reader.facts(transcripts[chat]!.path) else { continue }
+            let fAt = m["lastFocusedAt"] as? Double ?? 0
+            let opened = fAt > 0 && !burst.contains(fAt) ? Date(timeIntervalSince1970: fAt / 1000) : nil
+            let title = (m["title"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? f.title ?? f.firstPrompt ?? "Sessione"
+            consider(id: id, chat: chat, facts: f, title: title, cwd: m["cwd"] as? String ?? f.cwd, opened: opened, desktop: true)
+        }
+        // Chat dal Terminale (non quelle lanciate da script).
+        for (chat, u) in transcripts where !seenChats.contains(chat) && entry(u) == "cli" {
+            guard let f = reader.facts(u.path) else { continue }
+            consider(id: chat, chat: chat, facts: f, title: f.title ?? f.firstPrompt ?? "Sessione", cwd: f.cwd, opened: nil, desktop: false)
+        }
+
+        // Prima quelle rimaste davvero a metà, poi il lavoro di oggi; ognuna dalla più recente.
+        out.sort { a, b in a.why.strong != b.why.strong ? a.why.strong : a.at > b.at }
+        return out
+    }
 }
 
 /// Una sessione che ha appena cambiato stato verso qualcosa che ti riguarda.
@@ -83,6 +506,10 @@ extension SState {
 final class Store: ObservableObject {
     @Published var sessions: [Session] = []
     @Published var change: Change?         // ultimo cambio di stato importante
+    @Published var recents: [Recent] = []  // da riprendere: viste, ma rimaste a metà
+    private var recentsAt = Date.distantPast
+    private let finder = ResumeFinder()
+    private let chats = ChatReader(tail: 1 << 20)   // per le domande a fine turno delle sessioni nella lista
     private var loadedOnce = false
     let dir: URL
     private var titleCache: [String: (Date, String?)] = [:]
@@ -155,11 +582,19 @@ final class Store: ObservableObject {
                 ?? transcriptTitle(o["transcript"] as? String)
                 ?? (o["prompt"] as? String)
                 ?? project ?? "Sessione"
+            // Ha finito, ma con una domanda per te: la palla è tua, quindi "ti aspetta".
+            // Resta però una sessione finita: quando la apri esce dalla lista (e va in "Da riprendere").
+            var shown = st
+            var detail = o["detail"] as? String
+            if st == .done, let t = o["transcript"] as? String, let q = chats.facts(t)?.question {
+                shown = .waiting
+                detail = "Ti chiede: " + q
+            }
             out.append(Session(
-                id: id, state: st, title: title, project: project,
+                id: id, state: shown, title: title, project: project,
                 since: Date(timeIntervalSince1970: stateSince),
-                detail: o["detail"] as? String, entry: o["entry"] as? String ?? "cli",
-                term: o["term"] as? String, host: o["host"] as? String, file: f))
+                detail: detail, entry: o["entry"] as? String ?? "cli",
+                term: o["term"] as? String, host: o["host"] as? String, file: f, asks: shown != st))
         }
         out.sort { a, b in
             a.state.rank != b.state.rank ? a.state.rank < b.state.rank : a.since > b.since
@@ -179,6 +614,29 @@ final class Store: ObservableObject {
         }
         loadedOnce = true
         if out != sessions { sessions = out }
+        if now.timeIntervalSince(recentsAt) > 20 { loadRecents() }
+    }
+
+    /// Ricalcola "Da riprendere" in sottofondo. Le sessioni nella lista attiva non ci vanno.
+    func loadRecents() {
+        recentsAt = Date()
+        var active: Set<String> = []
+        for s in sessions { active.insert(s.id); if let h = s.host { active.insert(h) } }
+        finder.refresh(active: active) { [weak self] out in
+            guard let self else { return }
+            if out != self.recents { self.recents = out }
+        }
+    }
+
+    /// Togli da "Da riprendere": ricompare solo se ci lavori ancora.
+    func hide(_ r: Recent) {
+        var hidden = UserDefaults.standard.dictionary(forKey: ResumeFinder.hiddenKey) as? [String: Double] ?? [:]
+        hidden[r.id] = max(r.at.timeIntervalSince1970, Date().timeIntervalSince1970)
+        let old = Date().addingTimeInterval(-14 * 86400).timeIntervalSince1970
+        hidden = hidden.filter { $0.value > old }
+        UserDefaults.standard.set(hidden, forKey: ResumeFinder.hiddenKey)
+        recents.removeAll { $0.id == r.id }
+        loadRecents()
     }
 
     /// Metadati che l'app Claude tiene per ogni sessione (titolo, lastFocusedAt, isArchived).
@@ -295,6 +753,7 @@ final class Store: ObservableObject {
     func dismiss(_ s: Session) {
         try? FileManager.default.removeItem(at: s.file)
         load()
+        loadRecents()
     }
 }
 
@@ -304,37 +763,13 @@ final class UIState: ObservableObject {
     @Published var top = true
     @Published var summoned = false   // aperta a mano
     @Published var poke: Date?        // ultimo clic sulla sfera, per gioco
+    @Published var maxH: CGFloat = 640  // altezza massima del pannello: dipende dallo schermo e da dove sta la sfera
     @Published var boops = UserDefaults.standard.integer(forKey: "boops")   // quante volte l'hai svegliata
-    @Published var quip = Int.random(in: 0..<Quips.all.count)
+    @Published var recentsOpen = UserDefaults.standard.object(forKey: "recentsOpen") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(recentsOpen, forKey: "recentsOpen") }
+    }
     /// Il colore con cui la sfera spenta si sveglia: cambia a ogni clic.
     var wake: SState { [SState.working, .done, .waiting, .error][boops % 4] }
-}
-
-/// Le frasi del pannello vuoto: una diversa ogni volta che lo apri.
-enum Quips {
-    static let all = [
-        "Tutto tace. Sospetto.",
-        "Nessuna sessione. Claude medita, o aspetta te.",
-        "Zero task. Ora il collo di bottiglia sei tu.",
-        "La sfera dorme. Puoi svegliarla, se vuoi.",
-        "Inbox zero, versione Claude.",
-        "Qui non succede niente. Ancora.",
-        "Hai finito tutto? Sospetto anche questo.",
-        "Pronta quando lo sei tu.",
-        "Silenzio operoso. Senza operosità.",
-    ]
-    /// Cosa dire del giochino, in base a quante volte l'hai svegliata.
-    static func boops(_ n: Int) -> String {
-        switch n {
-        case 0: "Clicca la sfera: si sveglia."
-        case 1: "Svegliata 1 volta."
-        case 2..<10: "Svegliata \(n) volte."
-        case 10..<25: "Svegliata \(n) volte. Le piace."
-        case 25..<50: "Svegliata \(n) volte. Adesso è sveglia davvero."
-        case 50..<100: "Svegliata \(n) volte. Dovresti lavorare."
-        default: "Svegliata \(n) volte. Leggenda."
-        }
-    }
 }
 
 // MARK: - Misure
@@ -349,14 +784,74 @@ enum L {
     static var corner: CGFloat { dot / 2 + pad }
     static var rowCorner: CGFloat { corner - pad }
     static var headerH: CGFloat { dot + 2 * pad }
-    static let maxRows = 10
     static func rowH(_ s: Session) -> CGFloat { s.detail == nil ? 46 : 56 }
-    static let emptyH: CGFloat = 108
-    static func panelH(_ ss: [Session]) -> CGFloat {
-        ss.isEmpty ? headerH + emptyH + pad : headerH + ss.prefix(maxRows).reduce(0) { $0 + rowH($1) } + pad
+    static let emptyH: CGFloat = 46
+    static let recentH: CGFloat = 44
+    static let recentLabelH: CGFloat = 26
+    static let recentClosedExtra: CGFloat = 10   // chiusa: un po' d'aria verso il bordo, per bilanciare le righe sopra
+    static let hintH: CGFloat = 24                // "Altre 8 sotto" quando le attive scorrono
+    static let fadeH: CGFloat = 26
+    static let panelBG = Color(red: 0.06, green: 0.06, blue: 0.075)
+
+    /// Quanto può essere alto il pannello su uno schermo con questa altezza utile (barra dei menu e Dock esclusi).
+    /// `space` è lo spazio tra la sfera e il bordo opposto dello schermo.
+    static func maxPanelH(screen h: CGFloat, space: CGFloat) -> CGFloat {
+        min(max(520, h * 0.7), space - 24)
     }
-    static var windowSize: CGSize {
-        CGSize(width: panelW + 2 * margin, height: headerH + CGFloat(maxRows) * 56 + pad + 2 * margin)
+
+    /// Quante righe si vedono. nil = tutte, senza scorrere.
+    struct Fit: Equatable {
+        var active: CGFloat?     // altezza della finestra sulle attive, se scorrono
+        var recents: CGFloat     // altezza della lista "Da riprendere" (0 se chiusa o vuota)
+    }
+
+    /// "Da riprendere" al livello k: k righe intere, più mezza riga sfumata se ce ne sono altre.
+    static func recentsListH(_ n: Int, _ k: Int) -> CGFloat {
+        n <= k ? CGFloat(n) * recentH : (CGFloat(k) + 0.5) * recentH
+    }
+
+    /// Righe intere che stanno in `space`, più mezza della successiva: così si capisce che sotto c'è altro.
+    static func peekH(_ hs: [CGFloat], _ space: CGFloat) -> CGFloat {
+        var acc: CGFloat = 0, best = hs[0] + (hs.count > 1 ? hs[1] / 2 : 0)
+        for i in 0..<(hs.count - 1) {
+            acc += hs[i]
+            if acc + hs[i + 1] / 2 <= space { best = acc + hs[i + 1] / 2 } else { break }
+        }
+        return best
+    }
+
+    /// Lo spazio va prima alle attive. "Da riprendere" mostra al massimo 5 righe (+ mezza);
+    /// se non c'è posto scende fino a 3 (+ mezza), poi le attive scorrono; su uno schermo piccolo
+    /// "Da riprendere" scende ancora fino a 2 (+ mezza).
+    static func fit(_ ss: [Session], recents n: Int, open: Bool, maxH: CGFloat) -> Fit {
+        let label = n == 0 ? 0 : recentLabelH + (open ? 0 : recentClosedExtra)
+        let avail = maxH - headerH - pad - label
+        let showRecents = open && n > 0
+        if ss.isEmpty {
+            let k = [5, 4, 3, 2].first { emptyH + recentsListH(n, $0) <= avail } ?? 2
+            return Fit(active: nil, recents: showRecents ? recentsListH(n, k) : 0)
+        }
+        let hs = ss.map(rowH), all = hs.reduce(0, +)
+        guard showRecents else {
+            return Fit(active: all <= avail ? nil : peekH(hs, avail - hintH), recents: 0)
+        }
+        for k in [5, 4, 3] where all + recentsListH(n, k) <= avail {
+            return Fit(active: nil, recents: recentsListH(n, k))
+        }
+        let area3 = avail - recentsListH(n, 3) - hintH
+        if area3 >= 4.5 * 46 { return Fit(active: peekH(hs, area3), recents: recentsListH(n, 3)) }
+        if all + recentsListH(n, 2) <= avail { return Fit(active: nil, recents: recentsListH(n, 2)) }
+        return Fit(active: peekH(hs, avail - recentsListH(n, 2) - hintH), recents: recentsListH(n, 2))
+    }
+
+    static func panelH(_ ss: [Session], recents n: Int, open: Bool, maxH: CGFloat) -> CGFloat {
+        let f = fit(ss, recents: n, open: open, maxH: maxH)
+        let label = n == 0 ? 0 : recentLabelH + (open ? 0 : recentClosedExtra)
+        let rows = ss.isEmpty ? emptyH : (f.active.map { $0 + hintH } ?? ss.reduce(0) { $0 + rowH($1) })
+        return headerH + rows + label + f.recents + pad
+    }
+    static func windowSize(maxH: CGFloat) -> CGSize {
+        CGSize(width: panelW + 2 * margin, height: maxH + 2 * margin)
     }
 }
 
@@ -867,7 +1362,8 @@ func age(_ d: Date, now: Date = Date()) -> String {
     let s = max(0, now.timeIntervalSince(d))
     if s < 60 { return "ora" }
     if s < 3600 { return "\(Int(s / 60)) min" }
-    return "\(Int(s / 3600)) h"
+    if s < 86400 { return "\(Int(s / 3600)) h" }
+    return "\(Int(s / 86400)) g"
 }
 
 struct Row: View {
@@ -894,7 +1390,7 @@ struct Row: View {
                 }
             }
             Spacer(minLength: 4)
-            if hover && (s.state == .done || s.state == .error) {
+            if hover && (s.state == .done || s.state == .error || s.asks) {
                 Button(action: onDismiss) {
                     Image(systemName: "xmark")
                         .font(.system(size: 9, weight: .semibold))
@@ -928,6 +1424,112 @@ struct Row: View {
     }
 }
 
+/// L'intestazione di "Di recente": cliccandola apri e chiudi la lista.
+struct RecentsToggle: View {
+    @Binding var open: Bool
+    let count: Int
+    var pointsUp = false   // pannello ancorato in basso: la lista sta sopra
+    @State private var hover = false
+    var body: some View {
+        HStack(spacing: 6) {
+            Text("Da riprendere")
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundStyle(.white.opacity(hover ? 0.6 : 0.34))
+            if !open {
+                Text("\(count)")
+                    .font(.system(size: 10, weight: .semibold, design: .rounded))
+                    .monospacedDigit()
+                    .foregroundStyle(.white.opacity(0.24))
+                    .transition(.opacity)
+            }
+            Image(systemName: "chevron.down")
+                .font(.system(size: 8, weight: .bold))
+                .foregroundStyle(.white.opacity(hover ? 0.6 : 0.3))
+                .rotationEffect(.degrees(open ? (pointsUp ? 180 : 0) : -90))   // chiusa: punta a destra
+            Rectangle().fill(.white.opacity(0.08)).frame(height: 1)
+        }
+        .padding(.horizontal, 14)
+        .frame(height: L.recentLabelH)
+        .contentShape(Rectangle())
+        .onHover { hover = $0 }
+        .onTapGesture { open.toggle() }
+        .help(open ? "Chiudi" : "Apri")
+    }
+}
+
+extension Recent.Why {
+    var text: String {
+        switch self {
+        case .question(let q): "Ti ha chiesto: " + q
+        case .interrupted: "Interrotta prima della risposta"
+        case .unsaved(let n): n == 1 ? "1 file non salvato" : "\(n) file non salvati"
+        case .today: "Ci hai lavorato oggi"
+        }
+    }
+    var color: Color {
+        switch self {
+        case .question: SState.waiting.accent.opacity(0.75)
+        case .interrupted: SState.error.accent.opacity(0.75)
+        case .unsaved: .white.opacity(0.5)
+        case .today: .white.opacity(0.34)
+        }
+    }
+}
+
+/// Una sessione da riprendere: più quieta delle attive, con la sfera che dorme
+/// e sotto il titolo il motivo per cui è qui.
+struct RecentRow: View {
+    let r: Recent
+    let onOpen: () -> Void
+    let onHide: () -> Void
+    @State private var hover = false
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: min(L.rowCorner, L.recentH / 2), style: .continuous)
+        HStack(spacing: 10) {
+            Sphere(state: nil, seed: r.id).frame(width: 12, height: 12)
+                .opacity(hover ? 1 : 0.75)
+                .frame(width: 18)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(r.title)
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(.white.opacity(hover ? 0.9 : 0.66))
+                    .lineLimit(1)
+                Text(r.why.text)
+                    .font(.system(size: 10))
+                    .foregroundStyle(r.why.color)
+                    .lineLimit(1)
+            }
+            Spacer(minLength: 4)
+            if hover {
+                Button(action: onHide) {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 8.5, weight: .semibold))
+                        .foregroundStyle(.white.opacity(0.55))
+                        .frame(width: 18, height: 18)
+                        .background(Circle().fill(.white.opacity(0.1)))
+                }
+                .buttonStyle(.plain)
+                .help("È finita: togli dalla lista")
+            } else {
+                TimelineView(.periodic(from: .now, by: 20)) { tl in
+                    Text(age(r.at, now: tl.date))
+                        .font(.system(size: 10.5, weight: .medium))
+                        .monospacedDigit()
+                        .foregroundStyle(.white.opacity(0.28))
+                }
+            }
+        }
+        .padding(.horizontal, 14)
+        .frame(height: L.recentH)
+        .background(shape.fill(.white.opacity(hover ? 0.07 : 0)))
+        .contentShape(shape)
+        .onHover { hover = $0 }
+        .onTapGesture(perform: onOpen)
+        .help([r.title, r.why.text, r.project].compactMap { $0 }.joined(separator: "\n"))
+    }
+}
+
 /// La riga che ha appena cambiato stato si accende e poi si spegne piano.
 struct RowFlash: View {
     let at: Date
@@ -949,18 +1551,21 @@ struct OverlayView: View {
     @ObservedObject var store: Store
     @ObservedObject var ui: UIState
     var onOpen: (Session) -> Void
+    var onOpenRecent: (Recent) -> Void = { _ in }
     var onDragStart: () -> Void
     var onDragEnd: () -> Void
     var onResetPosition: () -> Void
     var onAction: (OverlayAction) -> Void = { _ in }
     var snap: (NSPoint) -> NSPoint = { $0 }
+    @State private var activeOffset: CGFloat = 0
+    @State private var recentOffset: CGFloat = 0
 
     var body: some View {
         let ss = store.sessions
         let hA: HorizontalAlignment = ui.leading ? .leading : .trailing
         let align = Alignment(horizontal: hA, vertical: ui.top ? .top : .bottom)
         let w = ui.expanded ? L.panelW : L.dot
-        let h = ui.expanded ? L.panelH(ss) : L.dot
+        let h = ui.expanded ? L.panelH(ss, recents: store.recents.count, open: ui.recentsOpen, maxH: ui.maxH) : L.dot
         let corner: CGFloat = ui.expanded ? L.corner : L.dot / 2
         let shape = RoundedRectangle(cornerRadius: corner, style: .continuous)
         let dotInset = ui.expanded ? L.pad : 0
@@ -969,9 +1574,9 @@ struct OverlayView: View {
         ZStack(alignment: align) {
             Color.clear
             ZStack(alignment: align) {
-                shape.fill(Color(red: 0.06, green: 0.06, blue: 0.075))
+                shape.fill(L.panelBG)
                 VStack(alignment: hA, spacing: 0) {
-                    if ui.top { header; rows } else { rows; header }
+                    if ui.top { header; rows; recents } else { recents; rows; header }
                 }
             }
             .frame(width: w, height: h, alignment: align)
@@ -997,6 +1602,8 @@ struct OverlayView: View {
         .animation(ui.expanded ? .spring(response: 0.2, dampingFraction: 0.86)       // apertura: parte subito
                                : .spring(response: 0.3, dampingFraction: 1), value: ui.expanded)  // chiusura: morbida
         .animation(.spring(response: 0.32, dampingFraction: 0.85), value: ss)
+        .animation(.spring(response: 0.32, dampingFraction: 0.85), value: store.recents)
+        .animation(.spring(response: 0.26, dampingFraction: 0.9), value: ui.recentsOpen)
         .environment(\.colorScheme, .dark)
     }
 
@@ -1044,19 +1651,56 @@ struct OverlayView: View {
         }
     }
 
+    private var fit: L.Fit {
+        L.fit(store.sessions, recents: store.recents.count, open: ui.recentsOpen, maxH: ui.maxH)
+    }
+
     @ViewBuilder private var rows: some View {
         if ui.expanded && store.sessions.isEmpty {
-            EmptyPanel(ui: ui, onNew: { onAction(.newSession) }, onResume: { onAction(.resume) })
+            EmptyPanel(onNew: { onAction(.newSession) })
                 .padding(.horizontal, L.pad)
-                .padding(ui.top ? .bottom : .top, L.pad)
+                .padding(ui.top ? .bottom : .top, store.recents.isEmpty ? L.pad : 0)
                 .frame(width: L.panelW)
                 .transition(.opacity.animation(.easeOut(duration: 0.14)))
         } else if ui.expanded {
-            VStack(spacing: 0) {
-                ForEach(Array(store.sessions.prefix(L.maxRows))) { s in
-                    Row(s: s, flash: store.change?.id == s.id ? store.change?.at : nil,
-                        onOpen: { onOpen(s) }, onDismiss: { store.dismiss(s) })
+            let ss = store.sessions
+            let viewport = fit.active
+            ScrollViewReader { proxy in
+                VStack(spacing: 0) {
+                    PeekScroll(height: viewport, contentH: ss.reduce(0) { $0 + L.rowH($1) },
+                               space: "active", offset: $activeOffset) {
+                        VStack(spacing: 0) {
+                            ForEach(ss) { s in
+                                Row(s: s, flash: store.change?.id == s.id ? store.change?.at : nil,
+                                    onOpen: { onOpen(s) }, onDismiss: { store.dismiss(s) })
+                                    .id(s.id)
+                            }
+                        }
+                    }
+                    if let viewport {
+                        MoreHint(sessions: ss, offset: activeOffset, viewport: viewport) { target in
+                            withAnimation(.spring(response: 0.4, dampingFraction: 0.9)) {
+                                proxy.scrollTo(target.id, anchor: target.top ? .top : .bottom)
+                            }
+                        }
+                    }
                 }
+            }
+            .padding(.horizontal, L.pad)
+            .padding(ui.top ? .bottom : .top, store.recents.isEmpty ? L.pad : 0)
+            .frame(width: L.panelW)
+            .transition(.opacity.animation(.easeOut(duration: 0.14)))
+        }
+    }
+
+    /// Da riprendere: le sessioni ferme ma non finite, con il motivo.
+    @ViewBuilder private var recents: some View {
+        if ui.expanded && !store.recents.isEmpty {
+            VStack(alignment: .leading, spacing: 0) {
+                if !ui.top { recentList }
+                RecentsToggle(open: $ui.recentsOpen, count: store.recents.count, pointsUp: !ui.top)
+                    .padding(ui.top ? .bottom : .top, ui.recentsOpen ? 0 : L.recentClosedExtra)
+                if ui.top { recentList }
             }
             .padding(.horizontal, L.pad)
             .padding(ui.top ? .bottom : .top, L.pad)
@@ -1065,10 +1709,27 @@ struct OverlayView: View {
         }
     }
 
+    @ViewBuilder private var recentList: some View {
+        if ui.recentsOpen {
+            let rs = store.recents
+            let full = CGFloat(rs.count) * L.recentH
+            let viewport = fit.recents
+            PeekScroll(height: viewport < full - 1 ? viewport : nil, contentH: full,
+                       space: "recents", offset: $recentOffset) {
+                VStack(spacing: 0) {
+                    ForEach(rs) { r in
+                        RecentRow(r: r, onOpen: { onOpenRecent(r) }, onHide: { store.hide(r) })
+                    }
+                }
+            }
+            .transition(.opacity.animation(.easeOut(duration: 0.12)))
+        }
+    }
+
     /// Un conteggio per stato: "1 ti aspetta  2 al lavoro  3 finite".
     private var summaryView: some View {
         let all = store.sessions
-        let groups: [(SState, Int)] = [SState.waiting, .error, .working, .done].compactMap { st in
+        let groups: [(SState, Int)] = [SState.waiting, .error, .done, .working].compactMap { st in
             let n = all.filter { $0.state == st }.count
             return n > 0 ? (st, n) : nil
         }
@@ -1109,35 +1770,122 @@ struct OverlayView: View {
     }
 }
 
-enum OverlayAction { case poke, newSession, resume }
+enum OverlayAction { case poke, newSession }
 
-/// Pannello quando non c'è nessuna sessione: una frase, due azioni e il giochino della sfera.
-struct EmptyPanel: View {
-    @ObservedObject var ui: UIState
-    var onNew: () -> Void
-    var onResume: () -> Void
+private struct OffsetKey: PreferenceKey {
+    static var defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = nextValue() }
+}
+
+/// Una lista che, se non ci sta, scorre: l'ultima riga si vede a metà e sfuma, così si capisce che sotto c'è altro.
+struct PeekScroll<Content: View>: View {
+    let height: CGFloat?          // nil: si vede tutto, niente scorrimento
+    let contentH: CGFloat
+    let space: String
+    @Binding var offset: CGFloat
+    @ViewBuilder var content: () -> Content
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            Text(Quips.all[ui.quip % Quips.all.count])
-                .font(.system(size: 12.5, weight: .medium))
-                .foregroundStyle(.white.opacity(0.88))
-                .lineLimit(2)
-                .frame(maxWidth: .infinity, minHeight: 34, alignment: .topLeading)
-            HStack(spacing: 6) {
-                PillButton(title: "Nuova sessione", icon: "plus", primary: true, action: onNew)
-                PillButton(title: "Riprendi l'ultima", icon: "arrow.uturn.backward", primary: false, action: onResume)
+        if let height {
+            Group {
+                if snapshotMode {   // ImageRenderer non disegna le ScrollView: mostro la posizione iniziale
+                    content().frame(height: height, alignment: .top).clipped()
+                } else {
+                    ScrollView(.vertical, showsIndicators: false) {
+                        content().background(GeometryReader { g in
+                            Color.clear.preference(key: OffsetKey.self, value: -g.frame(in: .named(space)).minY)
+                        })
+                    }
+                    .coordinateSpace(name: space)
+                    .onPreferenceChange(OffsetKey.self) { offset = $0 }
+                    .frame(height: height)
+                }
             }
-            .padding(.top, 6)
-            Text(Quips.boops(ui.boops))
-                .font(.system(size: 10.5, weight: .medium))
-                .foregroundStyle(.white.opacity(0.36))
-                .padding(.top, 10)
-                .contentTransition(.numericText())
-                .animation(.snappy, value: ui.boops)
+            .overlay(alignment: .bottom) {
+                LinearGradient(colors: [L.panelBG.opacity(0), L.panelBG], startPoint: .top, endPoint: .bottom)
+                    .frame(height: L.fadeH)
+                    .opacity(offset + height < contentH - 2 ? 1 : 0)
+                    .animation(.easeOut(duration: 0.15), value: offset + height < contentH - 2)
+                    .allowsHitTesting(false)
+            }
+        } else {
+            content()
         }
-        .padding(.horizontal, 14)
-        .padding(.top, 4)
-        .frame(height: L.emptyH, alignment: .top)
+    }
+}
+
+/// Sotto le attive, quando scorrono: quante ce ne sono ancora e in che stato. Clic: ci porta lì.
+struct MoreHint: View {
+    let sessions: [Session]
+    let offset: CGFloat
+    let viewport: CGFloat
+    var go: ((id: String, top: Bool)) -> Void
+    @State private var hover = false
+
+    var body: some View {
+        // righe non del tutto visibili sotto (o, se sei in fondo, sopra)
+        var y: CGFloat = 0
+        var below: [Session] = [], above: [Session] = []
+        for s in sessions {
+            let h = L.rowH(s)
+            if y + h > offset + viewport + 1 { below.append(s) }
+            else if y < offset - 1 { above.append(s) }
+            y += h
+        }
+        let up = below.isEmpty
+        let list = up ? above : below
+        let groups: [(SState, Int)] = [SState.waiting, .error, .done, .working].compactMap { st in
+            let n = list.filter { $0.state == st }.count
+            return n > 0 ? (st, n) : nil
+        }
+        return Button {
+            if up, let first = sessions.first { go((first.id, true)) }
+            else if let first = below.first { go((first.id, true)) }
+        } label: {
+            HStack(spacing: 8) {
+                Image(systemName: up ? "chevron.up" : "chevron.down")
+                    .font(.system(size: 9, weight: .bold))
+                Text(up ? "Altre \(list.count) sopra" : "Altre \(list.count) sotto")
+                    .font(.system(size: 11, weight: .medium))
+                Spacer(minLength: 6)
+                HStack(spacing: 9) {
+                    ForEach(groups, id: \.0) { st, n in
+                        HStack(spacing: 4) {
+                            Circle().fill(st.accent).frame(width: 6, height: 6)
+                            Text(groups.count == 1 ? "\(n) \(word(st, n))" : "\(n)")
+                                .font(.system(size: 11, weight: .medium)).monospacedDigit()
+                        }
+                    }
+                }
+            }
+            .foregroundStyle(.white.opacity(hover ? 0.7 : 0.45))
+            .padding(.horizontal, 12)
+            .frame(height: L.hintH)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { hover = $0 }
+        .opacity(list.isEmpty ? 0 : 1)
+    }
+
+    private func word(_ st: SState, _ n: Int) -> String {
+        switch st {
+        case .waiting: n == 1 ? "ti aspetta" : "ti aspettano"
+        case .error: n == 1 ? "errore" : "errori"
+        case .working: "al lavoro"
+        case .done: n == 1 ? "finita" : "finite"
+        }
+    }
+}
+
+/// Pannello quando non c'è nessuna sessione: solo il pulsante per aprirne una nuova.
+struct EmptyPanel: View {
+    var onNew: () -> Void
+    var body: some View {
+        PillButton(title: "Nuova sessione", icon: "plus", primary: true, action: onNew)
+            .padding(.horizontal, 7)
+            .padding(.top, 2)
+            .frame(height: L.emptyH, alignment: .top)
     }
 }
 
@@ -1528,7 +2276,7 @@ final class Controller: NSObject {
     private let forceExpanded = ProcessInfo.processInfo.environment["CS_FORCE_EXPANDED"] == "1"
 
     func start() {
-        let size = L.windowSize
+        let size = L.windowSize(maxH: ui.maxH)
         panel = OverlayPanel(contentRect: NSRect(origin: .zero, size: size),
                              styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         panel.isOpaque = false
@@ -1541,6 +2289,7 @@ final class Controller: NSObject {
 
         let view = OverlayView(store: store, ui: ui,
                                onOpen: { [weak self] s in self?.open(s) },
+                               onOpenRecent: { [weak self] r in self?.openRecent(r) },
                                onDragStart: { [weak self] in self?.dragStarted() },
                                onDragEnd: { [weak self] in self?.dragEnded() },
                                onResetPosition: { [weak self] in self?.resetPosition() },
@@ -1551,6 +2300,11 @@ final class Controller: NSObject {
         panel.contentView = host
 
         restorePosition()
+        // Schermo cambiato (monitor collegato, risoluzione, Dock): ricalcolo l'altezza massima.
+        _ = NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification,
+                                                   object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.restorePosition() }
+        }
         panel.orderFrontRegardless()
         if forceExpanded { ui.expanded = true }
         else if CommandLine.arguments.contains("--updated") { ui.poke = Date() }   // dopo l'aggiornamento: resta dov'era e saluta
@@ -1567,7 +2321,7 @@ final class Controller: NSObject {
     /// Rettangolo visibile (pallino o pannello) in coordinate schermo.
     private func contentRect() -> NSRect {
         let w = ui.expanded ? L.panelW : L.dot
-        let h = ui.expanded ? L.panelH(store.sessions) : L.dot
+        let h = ui.expanded ? L.panelH(store.sessions, recents: store.recents.count, open: ui.recentsOpen, maxH: ui.maxH) : L.dot
         let f = panel.frame
         let x = ui.leading ? f.minX + L.margin : f.maxX - L.margin - w
         let y = ui.top ? f.maxY - L.margin - h : f.minY + L.margin
@@ -1586,9 +2340,6 @@ final class Controller: NSObject {
         if inside {
             leaveAt = nil
             if !ui.expanded && !waitForExit && NSEvent.pressedMouseButtons == 0 {
-                if store.sessions.isEmpty {   // una frase nuova ogni volta che apri il pannello vuoto
-                    ui.quip = (ui.quip + Int.random(in: 1..<Quips.all.count)) % Quips.all.count
-                }
                 ui.expanded = true   // apre appena entri nella zona, senza attese
             }
         } else {
@@ -1686,7 +2437,6 @@ final class Controller: NSObject {
             }
             ui.poke = Date()
         case .newSession: openClaude("claude://code/new?source=desktop_action")
-        case .resume: openClaude("claude://code/continue?session=last")
         }
     }
 
@@ -1732,7 +2482,7 @@ final class Controller: NSObject {
     private func open(_ s: Session) {
         let ws = NSWorkspace.shared
         defer {
-            if s.state == .done || s.state == .error { store.dismiss(s) }   // restano finché non le apri
+            if s.state == .done || s.state == .error || s.asks { store.dismiss(s) }   // restano finché non le apri
             ui.expanded = false
             waitForExit = true
         }
@@ -1764,6 +2514,28 @@ final class Controller: NSObject {
     }
 
 
+    private func openRecent(_ r: Recent) {
+        if r.desktop {
+            guard r.id.range(of: "^local_[A-Za-z0-9-]{1,64}$", options: .regularExpression) != nil else { return }
+            var c = URLComponents(string: "claude://code/continue")!
+            c.queryItems = [URLQueryItem(name: "session", value: r.id), URLQueryItem(name: "source", value: "url_external")]
+            openClaude(c.url!.absoluteString)
+            return
+        }
+        // Chat dal Terminale: la riapre in una finestra nuova con "claude --resume".
+        guard r.id.range(of: "^[A-Za-z0-9-]{1,64}$", options: .regularExpression) != nil else { return }
+        ui.expanded = false
+        waitForExit = true
+        let q = { (s: String) in "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'" }
+        let cd = r.cwd.map { "cd \(q($0)) && " } ?? ""
+        let script = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("claude-resume-\(r.id).command")
+        do {
+            try "#!/bin/zsh -l\n\(cd)exec claude --resume \(r.id)\n".write(to: script, atomically: true, encoding: .utf8)
+            try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: script.path)
+            NSWorkspace.shared.open(script)
+        } catch {}
+    }
+
     /// Aprendo l'app (doppio clic, Spotlight) il pallino viene sullo schermo dove hai il mouse
     /// e mostra la lista per qualche secondo.
     func summon() {
@@ -1776,7 +2548,12 @@ final class Controller: NSObject {
 
     // Posizione: salvo l'angolo "ancorato" del pallino, così l'apertura parte sempre da lì.
     private func place(corner c: NSPoint) {
-        let s = L.windowSize
+        let screen = NSScreen.screens.first { $0.frame.insetBy(dx: -30, dy: -30).contains(c) } ?? NSScreen.main
+        if let vf = screen?.visibleFrame {
+            let space = ui.top ? c.y - vf.minY : vf.maxY - c.y   // dalla sfera al bordo opposto
+            ui.maxH = L.maxPanelH(screen: vf.height, space: space)
+        }
+        let s = L.windowSize(maxH: ui.maxH)
         let x = ui.leading ? c.x - L.margin : c.x + L.margin - s.width
         let y = ui.top ? c.y + L.margin - s.height : c.y - L.margin
         panel.setFrame(NSRect(x: x, y: y, width: s.width, height: s.height), display: true)
@@ -1845,7 +2622,83 @@ let snapshotMode = ProcessInfo.processInfo.environment["CS_SNAPSHOT"] != nil
     for (name, expanded) in [("collapsed", false), ("expanded", true)] {
         let ui = UIState(); ui.expanded = expanded
         write(OverlayView(store: store, ui: ui, onOpen: { _ in }, onDragStart: {}, onDragEnd: {}, onResetPosition: {})
-                .frame(width: L.windowSize.width, height: L.windowSize.height).background(wall), name)
+                .frame(width: L.windowSize(maxH: ui.maxH).width, height: L.windowSize(maxH: ui.maxH).height).background(wall), name)
+    }
+    // Nessuna sessione attiva: "Di recente" aperto e chiuso.
+    let empty = Store(); empty.sessions = []; empty.recents = ResumeFinder().scanNow()
+    for (name, open) in [("empty-open", true), ("empty-closed", false)] {
+        let ui = UIState(); ui.expanded = true; ui.recentsOpen = open
+        write(OverlayView(store: empty, ui: ui, onOpen: { _ in }, onDragStart: {}, onDragEnd: {}, onResetPosition: {})
+                .frame(width: L.windowSize(maxH: 640).width, height: 420, alignment: .top).background(wall), name)
+    }
+    // Scenari: quante righe si vedono con 2, 5, 10 e 20 sessioni attive (dati finti).
+    if ProcessInfo.processInfo.environment["CS_SCENARIOS"] != nil {
+        let names = ["Talk serale", "Analitica limite", "Email review", "Funky snowboard", "Audit conversione form V3",
+                     "Nuova presentazione Leonardo", "Rimozione privany + Persone", "Titoli puntata Marcello",
+                     "Dashboard analitiche lead magnet", "Gestionale newsletter Gmail", "Sistema lead Q1 2027",
+                     "Tracking inbound UTM", "Pulse web dashboard", "Varianti storia Instagram", "Form dati e validazione",
+                     "Benchmark free bites", "Cover episodio", "Link e debug documento", "Vista debug del form", "BI workspace"]
+        let states: [SState] = [.working, .waiting, .done, .working, .error, .done, .working, .waiting, .done, .working]
+        let whys: [Recent.Why] = [.question("Da quale prossimo passo partiamo?"), .unsaved(2), .interrupted, .today]
+        let pending = (0..<20).map { i in
+            Recent(id: "p\(i)", title: names[(i + 7) % names.count], project: nil, why: whys[i % whys.count],
+                   at: Date().addingTimeInterval(-Double(i) * 1900), cwd: nil, desktop: true)
+        }
+        func fake(_ n: Int) -> (Store, UIState) {
+            let st = Store(); let ui = UIState(); ui.expanded = true; ui.recentsOpen = true
+            st.sessions = (0..<n).map { i in
+                Session(id: "s\(i)", state: states[i % states.count], title: names[i % names.count], project: nil,
+                        since: Date().addingTimeInterval(-Double(i) * 400),
+                        detail: states[i % states.count] == .waiting ? "Ti chiede: Faccio il commit?" : nil,
+                        entry: "claude-desktop", term: nil, host: nil, file: URL(fileURLWithPath: "/dev/null"))
+            }.sorted { $0.state.rank < $1.state.rank }
+            st.recents = pending
+            return (st, ui)
+        }
+        // Schermi: altezza utile in punti (senza barra dei menu; con il Dock dove indicato).
+        let screens: [(String, CGFloat)] = [("Air 13\" testo grande", 700), ("Air 13\" con Dock", 849),
+                                            ("Pro 14\"", 945), ("Pro 16\"", 1080), ("Monitor 27\"", 1415)]
+        let k: CGFloat = 0.42
+        let W = L.windowSize(maxH: 0).width
+        func cell(_ n: Int, _ h: CGFloat, _ maxH: CGFloat) -> some View {
+            let (st, ui) = fake(n); ui.maxH = min(maxH, h - 10 - 24)
+            return OverlayView(store: st, ui: ui, onOpen: { _ in }, onDragStart: {}, onDragEnd: {}, onResetPosition: {})
+                .frame(width: W, height: h, alignment: .top)
+                .background(wall)
+                .overlay(Rectangle().strokeBorder(.white.opacity(0.25), lineWidth: 2))
+                .scaleEffect(k, anchor: .topLeading)
+                .frame(width: W * k, height: h * k, alignment: .topLeading)
+        }
+        func grid<R: Hashable>(_ rows: [R], _ title: @escaping (R) -> String, _ make: @escaping (R, CGFloat) -> AnyView) -> some View {
+            VStack(alignment: .leading, spacing: 22) {
+                HStack(alignment: .bottom, spacing: 14) {
+                    Text("").frame(width: 120)
+                    ForEach(screens, id: \.0) { sc in
+                        Text(sc.0).font(.system(size: 11, weight: .semibold)).foregroundStyle(.white.opacity(0.8))
+                            .frame(width: W * k, alignment: .leading)
+                    }
+                }
+                ForEach(rows, id: \.self) { r in
+                    HStack(alignment: .top, spacing: 14) {
+                        Text(title(r)).font(.system(size: 12, weight: .semibold)).foregroundStyle(.white)
+                            .frame(width: 120, alignment: .leading)
+                        ForEach(screens, id: \.0) { sc in make(r, sc.1) }
+                    }
+                }
+            }.padding(24).background(Color(white: 0.1))
+        }
+        // 1) Regole per l'altezza massima, con 12 attive e 20 da riprendere.
+        let rules: [(String, (CGFloat) -> CGFloat)] = [
+            ("A · 70%, minimo 520", { (h: CGFloat) -> CGFloat in max(520, h * 0.7) }),
+            ("B · 14 righe fisse", { (_: CGFloat) -> CGFloat in L.headerH + 14 * 46 }),
+            ("C · 60%", { (h: CGFloat) -> CGFloat in h * 0.6 }),
+            ("D · tutto lo schermo", { (h: CGFloat) -> CGFloat in h }),
+        ]
+        write(grid(Array(rules.indices), { rules[$0].0 }) { i, h in AnyView(cell(12, h, rules[i].1(h))) }, "regole")
+        // 2) La regola scelta, con 0, 3, 5, 10 e 20 attive.
+        write(grid([0, 3, 5, 10, 20], { "\($0) attive" }) { n, h in
+            AnyView(cell(n, h, L.maxPanelH(screen: h, space: h - 10)))
+        }, "scenarios")
     }
     // Pallino per stato, con alone e numero di finite.
     let label = { (s: String) in Text(s).font(.system(size: 10)).foregroundStyle(.white.opacity(0.6)) }
@@ -1952,6 +2805,14 @@ if let out = ProcessInfo.processInfo.environment["CS_ICON"] {
         if let cg = r.cgImage, let png = NSBitmapImageRep(cgImage: cg).representation(using: .png, properties: [:]) {
             try? png.write(to: URL(fileURLWithPath: out))
         }
+    }
+    exit(0)
+}
+
+if ProcessInfo.processInfo.environment["CS_PENDING"] != nil {
+    // Solo per verifiche: stampa "Da riprendere" con i motivi.
+    for r in ResumeFinder().scanNow() {
+        print(age(r.at), "|", r.title, "|", r.why.text, r.desktop ? "" : "(Terminale)", "|", r.debug)
     }
     exit(0)
 }

@@ -11,9 +11,22 @@ Una piccola sfera sempre in primo piano sul Mac che ti dice come stanno le tue s
 
 Passa il mouse sulla sfera per vedere la lista delle sessioni, con il conteggio per stato; cliccane una per aprire proprio quella sessione nell'app Claude. Il numero verde sulla sfera dice quante sessioni hanno finito.
 
+Se Claude finisce il turno con una domanda per te ("Faccio il commit?"), la sessione diventa arancione e la riga mostra la domanda: la palla è tua, anche se tecnicamente ha finito.
+
+Sotto, in **Da riprendere**, ci sono le sessioni che hai già visto ma sembrano rimaste a metà. Ogni riga dice perché è lì:
+
+- **Ti ha chiesto: …**: Claude ti ha fatto una domanda e non hai risposto
+- **Interrotta prima della risposta**: hai scritto (o l'hai fermata) e Claude non ha risposto
+- **N file non salvati**: file modificati da quella sessione, non ancora salvati su git
+- **Ci hai lavorato oggi**: tanti messaggi, un prompt lungo o tanto lavoro di Claude
+
+Quelle di oggi ci sono tutte; dei giorni prima restano solo quelle in cui ci hai messo impegno, per al massimo 3 giorni. "Ci hai lavorato oggi" sparisce il giorno dopo, alle 5. Le aperture fatte dall'app Claude da sola non contano. Clicca la scritta per aprire o chiudere la lista, una sessione per riaprirla, la ✕ per dire che è finita (ricompare se ci lavori ancora). Archiviarla nell'app Claude la toglie per sempre.
+
+Il pannello è alto al massimo il 70% dello schermo, e lo spazio va prima alle sessioni attive. "Da riprendere" mostra al massimo 5 righe; se ce ne sono altre, la sesta si vede a metà e sfuma, e il resto scorre. Quando le attive sono tante, "Da riprendere" scende a 3 righe (a 2 su uno schermo piccolo). Se nemmeno le attive ci stanno, scorrono anche loro: l'ultima riga si vede a metà e sotto c'è scritto quante altre ce ne sono e in che stato. Cliccala per scorrere fino a loro. Le sessioni al lavoro stanno in fondo, perché non ti chiedono niente.
+
 Quando una sessione finisce, va in errore o ti aspetta, la sfera fa un piccolo salto e manda delle onde nel colore dello stato; nella lista la riga si accende. L'errore si nota di più: un'onda in più e un piccolo tremolio.
 
-Quando non c'è nessuna sessione la sfera resta lì, spenta. Passandoci sopra puoi aprire una nuova sessione o riprendere l'ultima. Se la clicchi, si sveglia per un attimo.
+Quando non c'è nessuna sessione la sfera resta lì, spenta. Passandoci sopra puoi aprirne una nuova. Se la clicchi, si sveglia per un attimo.
 
 Puoi trascinarla dove vuoi. Mentre la sposti compaiono dei segnaposto agli angoli dello schermo e al centro del bordo in alto e in basso. Se la lanci verso uno, o la lasci dentro il suo cerchio, ci scivola dentro; se la muovi piano, resta esattamente dove la posi.
 
