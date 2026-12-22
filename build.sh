@@ -14,7 +14,7 @@ BUILD="${BUILD:-$(date +%Y%m%d%H%M)}"
 rm -rf "$APP" && mkdir -p build dist "$APP/Contents/MacOS" "$APP/Contents/Resources"
 
 for arch in arm64 x86_64; do
-  xcrun swiftc "${FLAGS[@]}" -target $arch-apple-macos14 src/app/main.swift  -o build/ClaudeSessions-$arch
+  xcrun swiftc "${FLAGS[@]}" -target $arch-apple-macos14 src/app/*.swift  -o build/ClaudeSessions-$arch
   xcrun swiftc "${FLAGS[@]}" -target $arch-apple-macos14 src/hook/main.swift -o build/cs-hook-$arch
 done
 lipo -create build/ClaudeSessions-arm64 build/ClaudeSessions-x86_64 -output "$APP/Contents/MacOS/ClaudeSessions"

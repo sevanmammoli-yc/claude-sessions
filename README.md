@@ -30,6 +30,10 @@ Quando non c'è nessuna sessione la sfera resta lì, spenta. Passandoci sopra pu
 
 Puoi trascinarla dove vuoi. Mentre la sposti compaiono dei segnaposto agli angoli dello schermo e al centro del bordo in alto e in basso. Se la lanci verso uno, o la lasci dentro il suo cerchio, ci scivola dentro; se la muovi piano, resta esattamente dove la posi.
 
+La **luna** nel pannello accende la modalità notte: la sfera lancia un'onda su tutto lo schermo e diventa una luna. Finché è accesa, ogni sessione che finisce, ti aspetta o va in errore suona, e il Mac non va in stop.
+
+Ogni tanto la sfera fa qualcosa di strano. Dura poco e torna sempre normale; con "Riduci movimento" attivo sul Mac non succede.
+
 ## Scaricala
 
 **[⬇︎ Scarica Claude-Sessions.zip](https://github.com/sevanmammoli-yc/claude-sessions/releases/latest/download/Claude-Sessions.zip)**
@@ -82,6 +86,12 @@ Per pubblicare una nuova versione basta creare un tag: GitHub Actions compila l'
 
 ```bash
 git tag v0.3.0 && git push origin v0.3.0
+```
+
+Le sorprese stanno in `src/app/Surprises.swift`. Per provarle senza aspettare, questo comando aggiunge **Prova una sorpresa** al menu del clic destro:
+
+```bash
+defaults write app.claudesessions.overlay surprisesMenu -bool true
 ```
 
 ---

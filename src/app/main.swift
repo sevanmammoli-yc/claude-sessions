@@ -522,8 +522,7 @@ enum Night {
     static func set(_ v: Bool) {
         UserDefaults.standard.set(v, forKey: key)
         apply()
-        if v { sound("on", volume: 0.6) }   // buonanotte: e senti subito che i suoni funzionano
-        else { ack() }
+        if !v { ack() }   // accendendola nessun suono: lo dice l'onda (NightWave)
     }
 
     /// Tiene sveglio il Mac finché è accesa (lo schermo può spegnersi).
@@ -580,6 +579,7 @@ enum Night {
 final class Store: ObservableObject {
     @Published var sessions: [Session] = []
     @Published var change: Change?         // ultimo cambio di stato importante
+    var onFresh: (([SState]) -> Void)?     // tutti i cambi appena arrivati, per le sorprese
     @Published var recents: [Recent] = []  // da riprendere: viste, ma rimaste a metà
     private var recentsAt = Date.distantPast
     /// Pannello aperto: "Da riprendere" si aggiorna subito e resta fresca. Chiuso: quasi ferma.
@@ -687,6 +687,7 @@ final class Store: ObservableObject {
             if let top = fresh.min(by: { $0.state.urgency < $1.state.urgency }) {
                 change = Change(id: top.id, state: top.state, title: top.title, at: now)
                 if Night.on { Night.play(top.state) }
+                onFresh?(fresh.map(\.state))
             }
         }
         loadedOnce = true
@@ -866,8 +867,13 @@ final class UIState: ObservableObject {
         didSet { UserDefaults.standard.set(recentsOpen, forKey: "recentsOpen") }
     }
     @Published var night = Night.on {
-        didSet { if night != Night.on { Night.set(night) } }
+        didSet { if night != Night.on { Night.set(night); nightAt = Date(); onNight?(night) } }
     }
+    @Published var nightAt: Date?          // quando l'hai accesa o spenta
+    var onNight: ((Bool) -> Void)?
+    @Published var gag: Gag.Play?          // la sorpresa in corso
+    @Published var squash: CGFloat = 0     // schiacciata contro un bordo, lungo l'angolo qui sotto
+    var squashAngle = 0.0
     /// Il colore con cui la sfera spenta si sveglia: cambia a ogni clic.
     var wake: SState { [SState.working, .done, .waiting, .error][boops % 4] }
 }
@@ -1261,6 +1267,15 @@ struct Dot: View {
     var at: Double? = nil
     var poke: Date? = nil          // clic per gioco: si schiaccia e rimbalza come una gelatina
     var wake: SState = .working    // il colore con cui si sveglia se dorme
+    var gag: Gag.Play? = nil
+    var night = false
+    var nightAt: Date? = nil
+
+    /// Prima dell'onda trattiene il fiato, poi scatta. Spegnendo, l'onda le rientra dentro e la gonfia.
+    private func breath(_ e: Double) -> CGFloat {
+        if night { return e < 0.2 ? 1 - 0.4 * CGFloat(ease(0, 0.18, e)) : 1 + CGFloat(0.45 * exp(-5 * (e - 0.2)) * cos((e - 0.2) * 15)) }
+        return e < 0.72 ? 1 : 1 + CGFloat(0.35 * exp(-6 * (e - 0.72)) * sin((e - 0.72) * 18))
+    }
 
     var body: some View {
         TimelineView(.animation) { tl in
@@ -1270,6 +1285,11 @@ struct Dot: View {
             let pk = poke.map { tl.date.timeIntervalSince($0) } ?? 99
             let jelly: CGFloat = pk >= 0 && pk < 1.2 ? CGFloat(0.17 * exp(-5 * pk) * sin(24 * pk)) : 0
             let pokeColor = (state ?? wake).accent
+            let ge = gag.map { tl.date.timeIntervalSince($0.at) } ?? 99
+            let pose = Pose(gag?.gag, ge)
+            let ne = nightAt.map { tl.date.timeIntervalSince($0) } ?? 99
+            let moon = night ? ease(0.25, 1.2, ne) : 1 - ease(0.3, 0.8, ne)
+            let gulp = breath(ne)
             ZStack {
                 Circle().fill(Color(red: 0.07, green: 0.07, blue: 0.08))
                 if let c = change?.state, fx.flash > 0 {
@@ -1280,6 +1300,13 @@ struct Dot: View {
                 Sphere(state: state, seed: seed, at: at, poke: poke, wake: wake)
                     .frame(width: L.core, height: L.core)
                     .scaleEffect(x: fx.pop * (1 + jelly), y: fx.pop * (1 - jelly))
+                    .overlay { if moon > 0 { MoonShade(k: moon, t: t) } }
+                    .scaleEffect(gulp)
+                    .rotationEffect(.radians(pose.angle))
+                    .scaleEffect(x: pose.sx, y: pose.sy)
+                    .offset(x: pose.x, y: pose.y)
+                    .opacity(pose.opacity)
+                if let g = gag?.gag, ge < g.duration { Trick(gag: g, e: ge, t: t, state: state, seed: seed) }
                 ring(t: t)
                 if let c = change?.state, fx.flash > 0 {
                     Circle().strokeBorder(c.accent.opacity(fx.flash), lineWidth: 2)
@@ -1417,6 +1444,9 @@ struct NightToggle: View {
                 .font(.system(size: 12, weight: .semibold))
                 .foregroundStyle(on ? Night.tint : .white.opacity(hover ? 0.8 : 0.4))
                 .contentTransition(.symbolEffect(.replace))
+                .rotationEffect(.degrees(on ? -360 : (hover ? -18 : 0)))
+                .scaleEffect(hover ? 1.14 : 1)
+                .animation(.spring(response: 0.55, dampingFraction: 0.55), value: on)
                 .frame(width: 26, height: 26)
                 .background(Circle().fill(.white.opacity(on ? 0.12 : (hover ? 0.08 : 0))))
                 .contentShape(Circle())
@@ -1424,25 +1454,14 @@ struct NightToggle: View {
         .buttonStyle(.plain)
         .onHover { hover = $0 }
         .help(on ? "Modalità notte: accesa" : "Modalità notte: suona a ogni cambio di stato")
-        .animation(.easeOut(duration: 0.15), value: hover)
-    }
-}
-
-/// Modalità notte accesa: una piccola luna sulla sfera.
-struct MoonBadge: View {
-    var body: some View {
-        Image(systemName: "moon.fill")
-            .font(.system(size: 8, weight: .bold))
-            .foregroundStyle(Night.tint)
-            .frame(width: 15, height: 15)
-            .background(Circle().fill(Color(red: 0.07, green: 0.07, blue: 0.08)))
-            .allowsHitTesting(false)
+        .animation(.spring(response: 0.25, dampingFraction: 0.5), value: hover)
     }
 }
 
 // MARK: - Trascinamento (resta chiuso mentre lo sposti)
 
 final class DragNSView: NSView {
+    var onGrab: (() -> Void)?                    // premuta: se stava volando, la prendi al volo
     var onStart: (() -> Void)?
     var onEnd: (() -> Void)?
     var onTap: ((NSPoint, NSSize) -> Void)?      // clic senza spostare: punto nella vista
@@ -1453,6 +1472,7 @@ final class DragNSView: NSView {
 
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
     override func mouseDown(with event: NSEvent) {
+        onGrab?()
         startMouse = NSEvent.mouseLocation
         startOrigin = window?.frame.origin
         moved = false
@@ -1479,13 +1499,14 @@ final class DragNSView: NSView {
 }
 
 struct DragHandle: NSViewRepresentable {
+    var onGrab: () -> Void
     var onStart: () -> Void
     var onEnd: () -> Void
     var onTap: (NSPoint, NSSize) -> Void
     var snap: (NSPoint) -> NSPoint
     func makeNSView(context: Context) -> DragNSView { let v = DragNSView(); update(v); return v }
     func updateNSView(_ v: DragNSView, context: Context) { update(v) }
-    private func update(_ v: DragNSView) { v.onStart = onStart; v.onEnd = onEnd; v.onTap = onTap; v.snap = snap }
+    private func update(_ v: DragNSView) { v.onGrab = onGrab; v.onStart = onStart; v.onEnd = onEnd; v.onTap = onTap; v.snap = snap }
 }
 
 // MARK: - Viste
@@ -1725,14 +1746,13 @@ struct OverlayView: View {
                     if done > 0 {
                         CountBadge(n: done).offset(x: L.dot * 0.36, y: -L.dot * 0.36)
                     }
-                    if ui.night && !ui.expanded {   // aperta c'è già la luna nel pannello
-                        MoonBadge().offset(x: -L.dot * 0.36, y: L.dot * 0.36)
-                            .transition(.scale.combined(with: .opacity))
-                    }
                 }
                 .frame(width: L.dot, height: L.dot)
                 .padding(dotInset)
             }
+            .rotationEffect(.radians(ui.expanded ? 0 : -ui.squashAngle))
+            .scaleEffect(x: ui.expanded ? 1 : 1 - ui.squash, y: ui.expanded ? 1 : 1 + ui.squash * 0.7)
+            .rotationEffect(.radians(ui.expanded ? 0 : ui.squashAngle))
             .padding(L.margin)
 
         }
@@ -1748,7 +1768,8 @@ struct OverlayView: View {
     private var header: some View {
         let pad = ui.expanded ? L.pad : 0
         let lead = store.sessions.first
-        let dot = Dot(state: lead?.state, seed: lead?.id ?? "empty", change: store.change, poke: ui.poke, wake: ui.wake)
+        let dot = Dot(state: lead?.state, seed: lead?.id ?? "empty", change: store.change, poke: ui.poke, wake: ui.wake,
+                      gag: ui.gag, night: ui.night, nightAt: ui.nightAt)
         return HStack(spacing: 0) {
             if ui.leading { dot }
             if ui.expanded {
@@ -1769,7 +1790,7 @@ struct OverlayView: View {
         .frame(height: L.dot + 2 * pad)
         .background {
             if !snapshotMode {
-                DragHandle(onStart: onDragStart, onEnd: onDragEnd,
+                DragHandle(onGrab: { onAction(.grab) }, onStart: onDragStart, onEnd: onDragEnd,
                            onTap: { p, size in
                                // clic sulla sfera (non sul resto della testata): reagisce per gioco
                                let cx = ui.leading ? pad + L.dot / 2 : size.width - pad - L.dot / 2
@@ -1791,6 +1812,11 @@ struct OverlayView: View {
                     // fuori dal menu, così la finestra di conferma non si blocca
                     DispatchQueue.main.async { on ? HookSetup.connectInteractively() : HookSetup.disconnectInteractively() }
                 }))
+            if Gag.menu {
+                Menu("Prova una sorpresa") {
+                    ForEach(Gag.allCases, id: \.self) { g in Button(g.name) { onAction(.gag(g)) } }
+                }
+            }
             Divider()
             Button("Esci") { NSApp.terminate(nil) }
         }
@@ -1915,7 +1941,7 @@ struct OverlayView: View {
     }
 }
 
-enum OverlayAction { case poke, newSession }
+enum OverlayAction { case poke, newSession, grab, gag(Gag) }
 
 private struct OffsetKey: PreferenceKey {
     static var defaultValue: CGFloat = 0
@@ -2418,10 +2444,23 @@ final class Controller: NSObject {
     private var trail: [(t: TimeInterval, p: NSPoint)] = []   // ultimi punti del trascinamento, per la velocità
     private var glide: Timer?
     private var updater: Updater?
+    private let nightSky = NightSky()
+    private var mischief = Mischief()
+    private var gagTimer: Timer?
+    private var home: NSPoint?                       // dove torna dopo aver bussato
+    private var flying = false
+    private var clicks: [Date] = []
+    private var turns: [TimeInterval] = []           // cambi di verso mentre la trascini: la stai scuotendo
+    private var lastSide = 0
     private let forceExpanded = ProcessInfo.processInfo.environment["CS_FORCE_EXPANDED"] == "1"
 
     func start() {
-        ui.onExpand = { [weak self] open in self?.store.setOpen(open) }
+        ui.onExpand = { [weak self] open in
+            self?.store.setOpen(open)
+            if open { self?.stopKnock() }
+        }
+        ui.onNight = { [weak self] on in self?.nightFell(on) }
+        store.onFresh = { [weak self] states in self?.sawChanges(states) }
         let size = L.windowSize(maxH: ui.maxH)
         panel = OverlayPanel(contentRect: NSRect(origin: .zero, size: size),
                              styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
@@ -2462,6 +2501,132 @@ final class Controller: NSObject {
         let t = Timer(timeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in self?.tick() }
         RunLoop.main.add(t, forMode: .common)
         timer = t
+        let g = Timer(timeInterval: 15, repeats: true) { [weak self] _ in self?.maybeSurprise() }
+        g.tolerance = 3
+        RunLoop.main.add(g, forMode: .common)
+        gagTimer = g
+    }
+
+    // MARK: Sorprese
+
+    private var center: NSPoint {   // centro della sfera sullo schermo, anche a pannello aperto
+        let f = panel.frame, d = L.margin + L.dot / 2 + (ui.expanded ? L.pad : 0)
+        return NSPoint(x: ui.leading ? f.minX + d : f.maxX - d, y: ui.top ? f.maxY - d : f.minY + d)
+    }
+
+    private func nightFell(_ on: Bool) {
+        guard !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else { return }
+        let c = center
+        guard let screen = NSScreen.screens.first(where: { $0.frame.contains(c) }) ?? NSScreen.main else { return }
+        nightSky.play(on: on, from: c, screen: screen, below: panel)
+        if on {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
+                NSHapticFeedbackManager.defaultPerformer.perform(.levelChange, performanceTime: .now)
+            }
+        }
+    }
+
+    private func sawChanges(_ states: [SState]) {
+        // Qualcosa ti riguarda davvero: lo scherzo finisce qui.
+        if ui.gag != nil, states.contains(where: { $0 != .done }) { stopKnock(); ui.gag = nil }
+        guard let g = mischief.saw(states), Gag.enabled else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.3) { [weak self] in self?.play(g) }   // prima l'errore vero, poi si crepa
+    }
+
+    private func maybeSurprise() {
+        guard Gag.enabled, !ui.expanded, !dragging, holdUntil == nil, ui.gag == nil else { return }
+        // Solo se sei davanti al Mac: altrimenti aspetta che torni.
+        let away = [CGEventType.mouseMoved, .keyDown, .leftMouseDown, .scrollWheel]
+            .map { CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: $0) }.min() ?? 0
+        guard away < 60, let g = mischief.pick(store.sessions) else { return }
+        play(g)
+    }
+
+    private func play(_ g: Gag) {
+        let p = Gag.Play(gag: g, at: Date())
+        if g == .knock { guard !ui.expanded, !dragging else { return }; knock() }
+        ui.gag = p
+        DispatchQueue.main.asyncAfter(deadline: .now() + g.duration) { [weak self] in
+            if self?.ui.gag == p { self?.ui.gag = nil }
+        }
+    }
+
+    /// Impaziente: prende la rincorsa e batte contro il bordo più vicino.
+    private func knock() {
+        guard let vf = (NSScreen.screens.first { $0.frame.contains(center) } ?? NSScreen.main)?.visibleFrame else { return }
+        stopKnock()
+        let c = center, h = L.dot / 2, from = panel.frame.origin, start = Date()
+        let sides: [(gap: CGFloat, dx: CGFloat, dy: CGFloat)] = [(vf.maxX - c.x - h, 1, 0), (c.x - h - vf.minX, -1, 0),
+                                                                (vf.maxY - c.y - h, 0, 1), (c.y - h - vf.minY, 0, -1)]
+        let s = sides.min { $0.gap < $1.gap }!
+        let reach = min(max(s.gap, 6), 18)     // lontana dai bordi: bussa sul vetro, sul posto
+        home = from
+        ui.squashAngle = s.dx != 0 ? 0 : .pi / 2
+        glide?.invalidate()
+        let t = Timer(timeInterval: 1.0 / 120.0, repeats: true) { [weak self] _ in
+            guard let self else { return }
+            let e = Date().timeIntervalSince(start)
+            guard e < 2 else { self.stopKnock(); return }
+            let k = knockReach(e), back = -0.35 * ease(0, 0.12, e) * (1 - ease(1.8, 2, e)) * (1 - k)
+            let d = reach * CGFloat(k + back)
+            self.panel.setFrameOrigin(NSPoint(x: from.x + s.dx * d, y: from.y + s.dy * d))
+            self.ui.squash = 0.24 * CGFloat(ease(0.7, 1, k))
+        }
+        RunLoop.main.add(t, forMode: .common)
+        glide = t
+    }
+
+    private func stopKnock() {
+        guard let h = home else { return }
+        home = nil
+        glide?.invalidate(); glide = nil
+        panel.setFrameOrigin(h)
+        ui.squash = 0
+    }
+
+    /// Lanciata forte: vola e rimbalza sui bordi, poi va a posarsi nel punto d'appoggio più vicino.
+    private func fly(_ v: CGVector, on screen: NSScreen) {
+        let h = L.dot / 2, vf = screen.visibleFrame, b = vf.insetBy(dx: h, dy: h)
+        var f = Flight(p: center, v: v)
+        var last = Date(), hitAt = Date.distantPast, force = 0.0
+        let start = last
+        flying = true
+        glide?.invalidate()
+        let t = Timer(timeInterval: 1.0 / 120.0, repeats: true) { [weak self] tm in
+            guard let self else { tm.invalidate(); return }
+            let now = Date(), dt = min(now.timeIntervalSince(last), 1.0 / 30)
+            last = now
+            if let hit = f.step(dt, in: b) {
+                hitAt = now; force = hit.force; self.ui.squashAngle = hit.angle
+                NSHapticFeedbackManager.defaultPerformer.perform(.levelChange, performanceTime: .now)
+            }
+            self.panel.setFrameOrigin(NSPoint(x: f.p.x - self.dragOffset.x, y: f.p.y - self.dragOffset.y))
+            let u = now.timeIntervalSince(hitAt)
+            self.ui.squash = u < 0.6 ? CGFloat(0.42 * force * exp(-9 * u) * cos(24 * u)) : 0
+            guard f.speed < 420 || now.timeIntervalSince(start) > 4 else { return }
+            tm.invalidate()
+            self.ui.squash = 0
+            let a = self.anchors(vf).min { hypot($0.x - f.p.x, $0.y - f.p.y) < hypot($1.x - f.p.x, $1.y - f.p.y) }!
+            self.slide(to: NSPoint(x: a.x - self.dragOffset.x, y: a.y - self.dragOffset.y)) { [weak self] in self?.land() }
+        }
+        RunLoop.main.add(t, forMode: .common)
+        glide = t
+    }
+
+    private func land() {
+        flying = false
+        dragging = false
+        ui.squash = 0
+        snapAfterDrag()
+    }
+
+    /// Premuta mentre si muove da sola: si ferma lì, e da lì la puoi trascinare.
+    private func grabbed() {
+        stopKnock()
+        guard flying else { return }
+        glide?.invalidate(); glide = nil
+        land()
+        waitForExit = true
     }
 
     /// Rettangolo visibile (pallino o pannello) in coordinate schermo.
@@ -2499,6 +2664,8 @@ final class Controller: NSObject {
     }
 
     private func dragStarted() {
+        stopKnock()
+        turns = []; lastSide = 0
         dragging = true
         holdUntil = nil
         ui.summoned = false
@@ -2551,13 +2718,25 @@ final class Controller: NSObject {
         trail.append((now, c))
         guard let screen = NSScreen.screens.first(where: { $0.frame.contains(c) }) ?? NSScreen.main else { return origin }
         let pts = anchors(screen.visibleFrame)
-        let next = target(c, velocity(now), pts)
+        let v = velocity(now)
+        shake(v, now)
+        let next = target(c, v, pts)
         if next != snappedTo {
             snappedTo = next
             if next != nil { NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now) }
         }
         guide.show(on: screen, anchors: pts, active: next, below: panel)
         return origin
+    }
+
+    /// Avanti e indietro in fretta: la stai scuotendo.
+    private func shake(_ v: CGVector, _ now: TimeInterval) {
+        guard abs(v.dx) > 450 else { return }
+        let side = v.dx > 0 ? 1 : -1
+        if lastSide != 0, side != lastSide { turns.append(now) }
+        lastSide = side
+        turns.removeAll { now - $0 > 1.4 }
+        if turns.count >= 5, ui.gag == nil, Gag.enabled { turns = []; play(Mischief.shaken()) }
     }
 
     /// Fa scivolare la finestra fino a un punto, rallentando alla fine.
@@ -2583,6 +2762,12 @@ final class Controller: NSObject {
                 UserDefaults.standard.set(ui.boops, forKey: "boops")
             }
             ui.poke = Date()
+            clicks = clicks.filter { Date().timeIntervalSince($0) < 5 } + [Date()]
+            if clicks.count >= 10, ui.gag == nil, Gag.enabled { clicks = []; play(.dizzy) }
+        case .grab: grabbed()
+        case .gag(let g):   // dal menu di prova: chiudo il pannello, poi la vedi sulla sfera
+            holdUntil = nil; ui.expanded = false; waitForExit = true
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in self?.play(g) }
         case .newSession: openClaude("claude://code/new?source=desktop_action")
         }
     }
@@ -2600,7 +2785,7 @@ final class Controller: NSObject {
 
     /// Non la stai usando: chiusa, ferma, col mouse lontano e senza effetti in corso.
     private func isIdle() -> Bool {
-        guard !ui.expanded, !dragging, holdUntil == nil else { return false }
+        guard !ui.expanded, !dragging, holdUntil == nil, ui.gag == nil else { return false }
         if let c = store.change, Date().timeIntervalSince(c.at) < 5 { return false }
         return !contentRect().insetBy(dx: -120, dy: -120).contains(NSEvent.mouseLocation)
     }
@@ -2612,7 +2797,9 @@ final class Controller: NSObject {
         let c = NSPoint(x: r.midX, y: r.midY)
         let screen = NSScreen.screens.first(where: { $0.frame.contains(c) }) ?? NSScreen.main
         // Decido al rilascio: se ti eri fermato conta solo se sei dentro il cerchio.
-        if let screen { snappedTo = target(c, velocity(ProcessInfo.processInfo.systemUptime), anchors(screen.visibleFrame)) }
+        let v = velocity(ProcessInfo.processInfo.systemUptime)
+        if let screen, Gag.enabled, hypot(v.dx, v.dy) > Flight.minSpeed { snappedTo = nil; fly(v, on: screen); return }
+        if let screen { snappedTo = target(c, v, anchors(screen.visibleFrame)) }
         if let i = snappedTo, let screen {
             let a = anchors(screen.visibleFrame)[i]
             slide(to: NSPoint(x: a.x - dragOffset.x, y: a.y - dragOffset.y)) { [weak self] in
