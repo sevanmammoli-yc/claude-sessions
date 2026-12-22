@@ -3,6 +3,7 @@
 import AppKit
 import SwiftUI
 import ServiceManagement
+import IOKit.pwr_mgt
 
 // MARK: - Modello
 
@@ -503,6 +504,73 @@ extension SState {
     }
 }
 
+// MARK: - Modalità notte: suoni a ogni cambio di stato
+
+/// Accesa la sera quando vai a dormire: ogni sessione che finisce, ti aspetta o va in errore suona,
+/// e il Mac non va in stop da solo (altrimenti le sessioni si fermano).
+enum Night {
+    static let key = "nightMode"
+    static var on: Bool { UserDefaults.standard.bool(forKey: key) }
+    private static var awake: IOPMAssertionID = 0
+
+    static func set(_ v: Bool) {
+        UserDefaults.standard.set(v, forKey: key)
+        apply()
+        if v { sound("on", volume: 0.6) }   // buonanotte: e senti subito che i suoni funzionano
+        else { ack() }
+    }
+
+    /// Tiene sveglio il Mac finché è accesa (lo schermo può spegnersi).
+    static func apply() {
+        if on, awake == 0 {
+            IOPMAssertionCreateWithName(kIOPMAssertionTypePreventUserIdleSystemSleep as CFString,
+                                        IOPMAssertionLevel(kIOPMAssertionLevelOn),
+                                        "Claude Sessions: modalità notte" as CFString, &awake)
+        } else if !on, awake != 0 {
+            IOPMAssertionRelease(awake); awake = 0
+        }
+    }
+
+    static let tint = Color(red: 0.80, green: 0.84, blue: 1.0)
+
+    // Suoni disegnati per stato (scripts/sounds.py): finita sale e si risolve, ti aspetta resta in sospeso,
+    // errore scende di un semitono. Tutti intorno a 520 Hz, la frequenza che sveglia meglio.
+    private static func sound(_ name: String, volume: Float) {
+        let url = Bundle.main.url(forResource: "night-" + name, withExtension: "wav")
+        guard let snd = url.flatMap({ NSSound(contentsOf: $0, byReference: true) })
+                ?? (NSSound(named: NSSound.Name("Glass"))?.copy() as? NSSound) else { return }
+        snd.volume = volume
+        snd.play()
+    }
+
+    private static var last = Date.distantPast
+    private static var nag: DispatchWorkItem?
+    /// Se non guardi la sfera, ti aspetta ed errore tornano a suonare, sempre più forte.
+    private static let again: [(after: Double, volume: Float)] = [(60, 0.85), (180, 1), (420, 1)]
+
+    static func play(_ s: SState) {
+        guard s != .working, Date().timeIntervalSince(last) > 1.5 else { return }   // più cambi insieme: un suono solo
+        last = Date()
+        sound(s.rawValue, volume: 0.7)   // il primo è più morbido: se sei sveglio non ti spaventa
+        if s == .waiting || s == .error { nag?.cancel(); remind(s, step: 0) }
+    }
+
+    private static func remind(_ s: SState, step: Int) {
+        guard step < again.count else { nag = nil; return }
+        let wait = again[step].after - (step > 0 ? again[step - 1].after : 0)
+        let item = DispatchWorkItem {
+            guard on else { return }
+            sound(s.rawValue, volume: again[step].volume)
+            remind(s, step: step + 1)
+        }
+        nag = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + wait, execute: item)
+    }
+
+    /// Hai guardato (pannello aperto) o spento la modalità: niente più ripetizioni.
+    static func ack() { nag?.cancel(); nag = nil }
+}
+
 final class Store: ObservableObject {
     @Published var sessions: [Session] = []
     @Published var change: Change?         // ultimo cambio di stato importante
@@ -610,6 +678,7 @@ final class Store: ObservableObject {
             }
             if let top = fresh.min(by: { $0.state.urgency < $1.state.urgency }) {
                 change = Change(id: top.id, state: top.state, title: top.title, at: now)
+                if Night.on { Night.play(top.state) }
             }
         }
         loadedOnce = true
@@ -767,6 +836,9 @@ final class UIState: ObservableObject {
     @Published var boops = UserDefaults.standard.integer(forKey: "boops")   // quante volte l'hai svegliata
     @Published var recentsOpen = UserDefaults.standard.object(forKey: "recentsOpen") as? Bool ?? true {
         didSet { UserDefaults.standard.set(recentsOpen, forKey: "recentsOpen") }
+    }
+    @Published var night = Night.on {
+        didSet { if night != Night.on { Night.set(night) } }
     }
     /// Il colore con cui la sfera spenta si sveglia: cambia a ogni clic.
     var wake: SState { [SState.working, .done, .waiting, .error][boops % 4] }
@@ -1307,6 +1379,39 @@ struct CountBadge: View {
     }
 }
 
+/// La luna nel pannello: accende e spegne la modalità notte con un clic.
+struct NightToggle: View {
+    @Binding var on: Bool
+    @State private var hover = false
+    var body: some View {
+        Button { on.toggle() } label: {
+            Image(systemName: on ? "moon.fill" : "moon")
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(on ? Night.tint : .white.opacity(hover ? 0.8 : 0.4))
+                .contentTransition(.symbolEffect(.replace))
+                .frame(width: 26, height: 26)
+                .background(Circle().fill(.white.opacity(on ? 0.12 : (hover ? 0.08 : 0))))
+                .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .onHover { hover = $0 }
+        .help(on ? "Modalità notte: accesa" : "Modalità notte: suona a ogni cambio di stato")
+        .animation(.easeOut(duration: 0.15), value: hover)
+    }
+}
+
+/// Modalità notte accesa: una piccola luna sulla sfera.
+struct MoonBadge: View {
+    var body: some View {
+        Image(systemName: "moon.fill")
+            .font(.system(size: 8, weight: .bold))
+            .foregroundStyle(Night.tint)
+            .frame(width: 15, height: 15)
+            .background(Circle().fill(Color(red: 0.07, green: 0.07, blue: 0.08)))
+            .allowsHitTesting(false)
+    }
+}
+
 // MARK: - Trascinamento (resta chiuso mentre lo sposti)
 
 final class DragNSView: NSView {
@@ -1592,6 +1697,10 @@ struct OverlayView: View {
                     if done > 0 {
                         CountBadge(n: done).offset(x: L.dot * 0.36, y: -L.dot * 0.36)
                     }
+                    if ui.night && !ui.expanded {   // aperta c'è già la luna nel pannello
+                        MoonBadge().offset(x: -L.dot * 0.36, y: L.dot * 0.36)
+                            .transition(.scale.combined(with: .opacity))
+                    }
                 }
                 .frame(width: L.dot, height: L.dot)
                 .padding(dotInset)
@@ -1604,6 +1713,7 @@ struct OverlayView: View {
         .animation(.spring(response: 0.32, dampingFraction: 0.85), value: ss)
         .animation(.spring(response: 0.32, dampingFraction: 0.85), value: store.recents)
         .animation(.spring(response: 0.26, dampingFraction: 0.9), value: ui.recentsOpen)
+        .animation(.spring(response: 0.3, dampingFraction: 0.7), value: ui.night)
         .environment(\.colorScheme, .dark)
     }
 
@@ -1620,6 +1730,11 @@ struct OverlayView: View {
                     .transition(.opacity.animation(.easeOut(duration: 0.12)))
             }
             Spacer(minLength: 0)
+            if ui.expanded {
+                NightToggle(on: $ui.night)
+                    .padding(.trailing, ui.leading ? 0 : 8)
+                    .transition(.opacity.animation(.easeOut(duration: 0.12)))
+            }
             if !ui.leading { dot }
         }
         .padding(pad)
@@ -1636,6 +1751,8 @@ struct OverlayView: View {
             }
         }
         .contextMenu {
+            Toggle("Modalità notte (suoni)", isOn: $ui.night)
+            Divider()
             Button("Riporta in alto a destra", action: onResetPosition)
             Toggle("Apri all'avvio del Mac", isOn: Binding(
                 get: { SMAppService.mainApp.status == .enabled },
@@ -2341,6 +2458,7 @@ final class Controller: NSObject {
             leaveAt = nil
             if !ui.expanded && !waitForExit && NSEvent.pressedMouseButtons == 0 {
                 ui.expanded = true   // apre appena entri nella zona, senza attese
+                Night.ack()
             }
         } else {
             waitForExit = false
@@ -2541,7 +2659,7 @@ final class Controller: NSObject {
     func summon() {
         resetPosition()
         ui.summoned = true
-        ui.expanded = true
+        ui.expanded = true; Night.ack()
         holdUntil = Date().addingTimeInterval(3)
         panel.orderFrontRegardless()
     }
@@ -2838,5 +2956,5 @@ let controller = Controller()
 let delegate = AppDelegate(controller)
 app.delegate = delegate
 controller.start()
-DispatchQueue.main.async { HookSetup.checkOnLaunch() }
+DispatchQueue.main.async { HookSetup.checkOnLaunch(); Night.apply() }
 app.run()

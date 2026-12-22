@@ -8,7 +8,7 @@ cd "$(dirname "$0")"
 NAME="Claude Sessions"
 APP="build/$NAME.app"
 FLAGS=(-O -swift-version 5)
-VERSION="${VERSION:-0.4.0}"
+VERSION="${VERSION:-0.4.1}"
 BUILD="${BUILD:-$(date +%Y%m%d%H%M)}"
 
 rm -rf "$APP" && mkdir -p build dist "$APP/Contents/MacOS" "$APP/Contents/Resources"
@@ -21,6 +21,7 @@ lipo -create build/ClaudeSessions-arm64 build/ClaudeSessions-x86_64 -output "$AP
 lipo -create build/cs-hook-arm64        build/cs-hook-x86_64        -output "$APP/Contents/MacOS/cs-hook"
 rm -f build/ClaudeSessions-* build/cs-hook-*   # gli intermedi senza icona confondono la ricerca del Finder
 cp assets/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
+cp assets/sounds/*.wav "$APP/Contents/Resources/"   # modalità notte: si rigenerano con scripts/sounds.py
 
 cat > "$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
