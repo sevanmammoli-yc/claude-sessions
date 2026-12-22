@@ -326,6 +326,7 @@ final class ResumeFinder {
     private let git = GitDirty()
     private var metaCache: [String: (Date, [String: Any])] = [:]
     private var busy = false
+    private var next: (active: Set<String>, done: ([Recent]) -> Void)?   // chiesta mentre lavorava: la rifà appena finisce
     private let appRoot = URL(fileURLWithPath: NSHomeDirectory() + "/Library/Application Support/Claude/claude-code-sessions")
     private let projects = URL(fileURLWithPath: NSHomeDirectory() + "/.claude/projects")
 
@@ -344,12 +345,17 @@ final class ResumeFinder {
     static func effort(_ f: ChatFacts) -> Bool { f.userMsgs >= 4 || f.userChars >= 1500 || f.actions >= 100 }
 
     func refresh(active: Set<String>, done: @escaping ([Recent]) -> Void) {
-        guard !busy else { return }
+        guard !busy else { next = (active, done); return }
         busy = true
         let hidden = UserDefaults.standard.dictionary(forKey: Self.hiddenKey) as? [String: Double] ?? [:]
         queue.async { [self] in
             let out = scan(active: active, hidden: hidden)
-            DispatchQueue.main.async { self.busy = false; done(out) }
+            DispatchQueue.main.async {
+                self.busy = false
+                // Nel frattempo è cambiato qualcosa: questo risultato è già vecchio, vale il prossimo.
+                if let n = self.next { self.next = nil; self.refresh(active: n.active, done: n.done) }
+                else { done(out) }
+            }
         }
     }
 
@@ -576,6 +582,8 @@ final class Store: ObservableObject {
     @Published var change: Change?         // ultimo cambio di stato importante
     @Published var recents: [Recent] = []  // da riprendere: viste, ma rimaste a metà
     private var recentsAt = Date.distantPast
+    /// Pannello aperto: "Da riprendere" si aggiorna subito e resta fresca. Chiuso: quasi ferma.
+    private var isOpen = false
     private let finder = ResumeFinder()
     private let chats = ChatReader(tail: 1 << 20)   // per le domande a fine turno delle sessioni nella lista
     private var loadedOnce = false
@@ -682,16 +690,33 @@ final class Store: ObservableObject {
             }
         }
         loadedOnce = true
+        let moved = Set(out.map(\.id)) != Set(sessions.map(\.id))
         if out != sessions { sessions = out }
-        if now.timeIntervalSince(recentsAt) > 20 { loadRecents() }
+        // Tornata attiva: esce subito da "Da riprendere", senza aspettare il ricalcolo.
+        let active = activeIDs
+        if recents.contains(where: { active.contains($0.id) }) { recents.removeAll { active.contains($0.id) } }
+        // A pannello chiuso nessuno guarda la lista: un giro ogni 5 minuti basta a tenere pronta la memoria,
+        // così all'apertura restano da leggere solo le ultime novità.
+        let age = now.timeIntervalSince(recentsAt)
+        if isOpen ? (moved || age > 1.5) : age > 300 { loadRecents() }
+    }
+
+    func setOpen(_ v: Bool) {
+        guard v != isOpen else { return }
+        isOpen = v
+        if v { recentsAt = .distantPast; load() }   // hai aperto: attive e "Da riprendere" si aggiornano adesso
+    }
+
+    private var activeIDs: Set<String> {
+        var ids: Set<String> = []
+        for s in sessions { ids.insert(s.id); if let h = s.host { ids.insert(h) } }
+        return ids
     }
 
     /// Ricalcola "Da riprendere" in sottofondo. Le sessioni nella lista attiva non ci vanno.
     func loadRecents() {
         recentsAt = Date()
-        var active: Set<String> = []
-        for s in sessions { active.insert(s.id); if let h = s.host { active.insert(h) } }
-        finder.refresh(active: active) { [weak self] out in
+        finder.refresh(active: activeIDs) { [weak self] out in
             guard let self else { return }
             if out != self.recents { self.recents = out }
         }
@@ -827,7 +852,10 @@ final class Store: ObservableObject {
 }
 
 final class UIState: ObservableObject {
-    @Published var expanded = false
+    @Published var expanded = false {
+        didSet { if expanded != oldValue { onExpand?(expanded) } }
+    }
+    var onExpand: ((Bool) -> Void)?
     @Published var leading = false
     @Published var top = true
     @Published var summoned = false   // aperta a mano
@@ -2393,6 +2421,7 @@ final class Controller: NSObject {
     private let forceExpanded = ProcessInfo.processInfo.environment["CS_FORCE_EXPANDED"] == "1"
 
     func start() {
+        ui.onExpand = { [weak self] open in self?.store.setOpen(open) }
         let size = L.windowSize(maxH: ui.maxH)
         panel = OverlayPanel(contentRect: NSRect(origin: .zero, size: size),
                              styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
