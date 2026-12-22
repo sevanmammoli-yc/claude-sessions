@@ -73,7 +73,7 @@ class Pals{
     }else if(s==='waiting'){ // ti guarda, inclina la testa, saltella, controlla in giro, ricomincia
       const c=u%4.6,side=floor(u/4.6)%2?-1:1;L=R=EYE.wide;
       if(c<1.3){T.rot=.2*side;T.pitch=-.08;T.sy=1.03}
-      else if(c<2.5){const h=((c-1.3)%.6)/.6;T.y=-.3*sin(PI*h);T.sy=h<.14||h>.88?.84:1.07;T.sx=2-T.sy;T.pitch=-.12;stiff=420}
+      else if(c<2.5){const h=((c-1.3)%.6)/.6;T.y=-.24*sin(PI*h);T.sy=h<.14||h>.88?.84:1.07;T.sx=2-T.sy;T.pitch=-.12;stiff=420}
       else if(c<3.1){T.yaw=-.6*side;L=R=EYE.open}else if(c<3.7){T.yaw=.6*side;L=R=EYE.open}
       else{T.pitch=.03;T.sy=.93;T.sx=1.05;T.rot=-.1*side;L=R=EYE.open}
     }else if(s==='done'){ // salto con giro completo, coriandoli, poi soddisfatto
@@ -93,7 +93,7 @@ class Pals{
       if(c>5&&c<6.8){R=EYE.open;T.yaw=c<5.9?-.35:.35;T.pitch=0;stiff=110}
     }
     if(look){T.yaw+=look.x*.55;T.pitch+=look.y*.4}
-    for(const k of['x','y','rot','sx','sy'])spring(p,k,T[k],stiff,2*sqrt(stiff)*.42,dt);
+    for(const k of['x','y','rot','sx','sy'])spring(p,k,T[k],stiff,2*sqrt(stiff)*.5,dt);p.sy=clamp(p.sy,.66,1.17);p.sx=clamp(p.sx,.8,1.28);p.y=max(p.y,-.42);
     spring(p,'yaw',T.yaw,260,24,dt);spring(p,'pitch',T.pitch,200,22,dt);spring(p,'sat',T.sat,60,13,dt);
     for(const k of ST)spring(this.w,k,k===s?1:0,150,14,dt);
     const g=1-exp(-dt*22);[L,R].forEach((E,i)=>E.forEach((v,j)=>this.e[i][j]=mix(this.e[i][j],v,g)));
@@ -103,7 +103,7 @@ class Pals{
     this.bits=this.bits.filter(b=>b.l>0);
   }
   draw(g,S,t){
-    const R=S*.325,p=this.p,W=ST.map(k=>[k,this.w[k]]),tot=W.reduce((a,[,v])=>a+max(0,v),0)||1;
+    const R=S*.3,p=this.p,W=ST.map(k=>[k,this.w[k]]),tot=W.reduce((a,[,v])=>a+max(0,v),0)||1;
     const c0=[0,0,0],c1=[0,0,0];for(const[k,v]of W)for(let i=0;i<3;i++){c0[i]+=SKIN[k][0][i]*max(0,v)/tot;c1[i]+=SKIN[k][1][i]*max(0,v)/tot}
     g.save();g.translate(S/2,S/2+R*.08);
     const sat=front=>{if(p.sat<.03)return;for(let i=13;i>=0;i--){const a=t*3.1-i*.075,z=sin(a);if((z>0)!==front)continue;
