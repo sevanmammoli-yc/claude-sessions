@@ -32,7 +32,7 @@ Puoi trascinarla dove vuoi. Mentre la sposti compaiono dei segnaposto agli angol
 
 La **luna** nel pannello accende la modalità notte: la sfera lancia un'onda su tutto lo schermo e diventa una luna. Finché è accesa, ogni sessione che finisce, ti aspetta o va in errore suona, e il Mac non va in stop.
 
-Ogni tanto la sfera fa qualcosa di strano. Dura poco e torna sempre normale; con "Riduci movimento" attivo sul Mac non succede.
+Ogni tanto dalla sfera esce qualcosa di strano, e prende tutto lo schermo. Non blocca i clic, dura poco e torna tutto normale; con "Riduci movimento" attivo sul Mac non succede.
 
 ## Scaricala
 
@@ -88,7 +88,7 @@ Per pubblicare una nuova versione basta creare un tag: GitHub Actions compila l'
 git tag v0.3.0 && git push origin v0.3.0
 ```
 
-Le sorprese stanno in `src/app/Surprises.swift`. Per provarle senza aspettare, questo comando aggiunge **Prova una sorpresa** al menu del clic destro:
+Quando succedono le sorprese è in `src/app/Surprises.swift`; gli effetti a tutto schermo li disegna la scheda grafica (`Stage.swift` e `Shaders.swift`). Per provarle senza aspettare, questo comando aggiunge **Prova una sorpresa** al menu del clic destro:
 
 ```bash
 defaults write app.claudesessions.overlay surprisesMenu -bool true
