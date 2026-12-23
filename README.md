@@ -88,7 +88,7 @@ Per pubblicare una nuova versione basta creare un tag: GitHub Actions compila l'
 git tag v0.3.0 && git push origin v0.3.0
 ```
 
-Quando succedono le sorprese è in `src/app/Surprises.swift`; gli effetti a tutto schermo li disegna la scheda grafica (`Stage.swift` e `Shaders.swift`). Per provarle senza aspettare, questo comando aggiunge **Prova una sorpresa** al menu del clic destro:
+Quando succedono le sorprese è in `src/app/Surprises.swift`; gli effetti a tutto schermo li disegna la scheda grafica (`Stage.swift` e `Shaders.swift`), la fisica di palline, neve e vetro è in `Physics.swift` e le anteprime in piccolo in `Preview.swift`. Per provarle senza aspettare, questo comando aggiunge **Prova una sorpresa** al menu del clic destro:
 
 ```bash
 defaults write app.claudesessions.overlay surprisesMenu -bool true

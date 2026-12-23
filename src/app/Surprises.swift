@@ -23,6 +23,11 @@ enum Gag: String, CaseIterable {
         (UserDefaults.standard.object(forKey: key) as? Bool ?? true)
             && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
     }
+    /// Ognuna si può spegnere da sola.
+    var isOn: Bool {
+        get { UserDefaults.standard.object(forKey: "gag." + rawValue) as? Bool ?? true }
+        nonmutating set { UserDefaults.standard.set(newValue, forKey: "gag." + rawValue) }
+    }
     /// Voce di menu per provarle senza aspettare: defaults write app.claudesessions.overlay surprisesMenu -bool true
     static var menu: Bool { UserDefaults.standard.bool(forKey: "surprisesMenu") }
 }
@@ -46,7 +51,7 @@ func knockReach(_ e: Double) -> Double {
 struct Pose {
     var sx: CGFloat = 1, sy: CGFloat = 1, angle = 0.0, x: CGFloat = 0, y: CGFloat = 0, opacity = 1.0
 
-    init(_ g: Gag?, _ e: Double) {
+    init(_ g: Gag?, _ e: Double, kick: Double = 99) {
         guard let g, e >= 0, e < g.duration else { return }
         switch g {
         case .yawn:
@@ -66,25 +71,19 @@ struct Pose {
             x = CGFloat(5 * k * sin(e * 8)); y = CGFloat(2.4 * k * cos(e * 8))
             sx = 1 + CGFloat(0.12 * k * sin(e * 11)); sy = 1 - CGFloat(0.12 * k * sin(e * 11))
         case .crack:
-            // un sobbalzo a ogni colpo, poi trema finché non è riparata
-            for (c, k) in [(0.0, 0.6), (0.34, 0.8), (0.78, 1.2)] where e >= c {
-                let u = e - c
-                x += CGFloat(k * 4 * exp(-9 * u) * sin(u * 70)); sx += CGFloat(k * 0.22 * exp(-8 * u) * cos(u * 24)); sy -= CGFloat(k * 0.18 * exp(-8 * u) * cos(u * 24))
+            // un sobbalzo a ogni colpo, poi trema finché il vetro non si richiude
+            if kick < 1 {
+                x = CGFloat(5 * exp(-9 * kick) * sin(kick * 70)); sx += CGFloat(0.24 * exp(-8 * kick) * cos(kick * 24)); sy -= CGFloat(0.2 * exp(-8 * kick) * cos(kick * 24))
             }
-            if e > 1.2, e < 3.6 { x += CGFloat(0.5 * sin(e * 55)) }
-            let u = e - 3.75
-            if u > 0 { let b = CGFloat(0.28 * exp(-4 * u) * sin(u * 14)); sx += b; sy += b }
+            if e > 1.4, e < 3.8 { x += CGFloat(0.4 * sin(e * 55)) }
+            let u = e - 5.95
+            if u > 0 { let b = CGFloat(0.2 * exp(-6 * u) * sin(u * 16)); sx += b; sy += b }
         case .sunset:
             // si gonfia mentre il sole esce, poi resta calma
             let b = CGFloat(0.22 * ease(0, 0.9, e) * (1 - ease(1.2, 4, e))); sx += b; sy += b
         case .juggle:
-            // un colpo di reni a ogni lancio e a ogni presa
-            for i in 0..<5 {
-                for lap in 0...(i > 2 ? 2 : 3) {
-                    let u = e - (0.25 + 0.475 * Double(i) + 2.5 * Double(lap))
-                    if u > 0, u < 1 { let b = CGFloat(0.2 * exp(-9 * u) * cos(u * 26)); sx += b; sy -= b }
-                }
-            }
+            // un colpo di reni ogni volta che una pallina parte o rientra
+            if kick < 1 { let b = CGFloat(0.24 * exp(-8 * kick) * cos(kick * 25)); sx += b; sy -= b }
         case .snow:
             let k = exp(-2.2 * e)
             x = CGFloat(5 * k * sin(e * 34)); angle = 0.5 * k * sin(e * 34)
@@ -162,17 +161,31 @@ struct Flight {
 
 // MARK: - Quando succedono
 
-/// Decide quando è il momento. Tutto ha un limite, così resta una sorpresa.
+/// Decide quando è il momento. Devono essere rare davvero: al massimo una a settimana, e ognuna ha il suo riposo.
 struct Mischief {
-    private var knocks: [String: (n: Int, at: Date)] = [:]
-    private var lastYawn = Date.distantPast
     private var errors = 0
     private var lastError = Date.distantPast
-    private static let knockAfter: [Double] = [30, 45, 60]     // minuti di attesa: bussa tre volte in tutto, poi lascia stare
+    static let gap = 7.0                          // giorni tra una sorpresa e l'altra, qualunque sia
+    static func rest(_ g: Gag) -> Double {        // giorni prima di rivedere la stessa
+        switch g {
+        case .knock, .crack, .yawn: 21; case .sunset: 27; case .juggle: 45
+        case .dizzy, .snow: 0                      // queste le provochi tu
+        }
+    }
+    private static func last(_ g: Gag, _ d: UserDefaults) -> Double { d.double(forKey: "gagAt." + g.rawValue) }
+
+    /// Se si può, la segna e la restituisce.
+    private func take(_ g: Gag, _ now: Date, _ d: UserDefaults) -> Gag? {
+        let t = now.timeIntervalSince1970, day = 86400.0
+        guard d.object(forKey: "gag." + g.rawValue) as? Bool ?? true, t - Self.last(g, d) >= Self.rest(g) * day,
+              g == .sunset || Gag.allCases.allSatisfy({ t - Self.last($0, d) >= Self.gap * day }) else { return nil }
+        d.set(t, forKey: "gagAt." + g.rawValue)
+        return g
+    }
 
     /// Un errore è una sessione che si è fermata da sola (rete, limiti, API), non un bug nel codice.
     /// Tre di fila, senza nessuna finita in mezzo e a meno di due ore l'una dall'altra: si crepa.
-    mutating func saw(_ states: [SState], now: Date = Date()) -> Gag? {
+    mutating func saw(_ states: [SState], now: Date = Date(), store d: UserDefaults = .standard) -> Gag? {
         for s in states {
             if s == .done { errors = 0 }
             if s == .error {
@@ -182,35 +195,26 @@ struct Mischief {
         }
         guard errors >= 3 else { return nil }
         errors = 0
-        return .crack
+        return take(.crack, now, d)
     }
 
-    mutating func pick(_ ss: [Session], now: Date = Date(), chance: Double = .random(in: 0..<1),
-                       store d: UserDefaults = .standard) -> Gag? {
-        let c = Calendar.current.dateComponents([.year, .month, .day, .hour, .weekday], from: now)
-        let today = "\(c.year!)-\(c.month!)-\(c.day!)", hour = c.hour!
-        if c.weekday == 6, hour == 18, d.string(forKey: "lastSunset") != today {
-            d.set(today, forKey: "lastSunset"); return .sunset
-        }
-        let waiting = ss.filter { $0.state == .waiting }
-        knocks = knocks.filter { k in waiting.contains { $0.id == k.key } }
-        for s in waiting {
-            let k = knocks[s.id] ?? (0, .distantPast)
-            guard k.n < Self.knockAfter.count, now.timeIntervalSince(s.since) >= Self.knockAfter[k.n] * 60,
-                  now.timeIntervalSince(k.at) >= 15 * 60 else { continue }
-            for w in waiting { knocks[w.id] = ((knocks[w.id]?.n ?? 0) + 1, now) }   // una bussata vale per tutte
-            return .knock
-        }
-        if (2..<5).contains(hour), now.timeIntervalSince(lastYawn) > 25 * 60 { lastYawn = now; return .yawn }
-        // Giocoliere: con tre o più al lavoro, in media dopo due ore, e mai più di una volta al giorno.
-        if ss.filter({ $0.state == .working }).count >= 3, chance < 1.0 / 480, d.string(forKey: "lastJuggle") != today {
-            d.set(today, forKey: "lastJuggle"); return .juggle
-        }
+    func pick(_ ss: [Session], now: Date = Date(), chance: Double = .random(in: 0..<1), store d: UserDefaults = .standard) -> Gag? {
+        let c = Calendar.current.dateComponents([.hour, .weekday], from: now), hour = c.hour!
+        if c.weekday == 6, hour == 18, let g = take(.sunset, now, d) { return g }
+        if ss.contains(where: { $0.state == .waiting && now.timeIntervalSince($0.since) >= 45 * 60 }), let g = take(.knock, now, d) { return g }
+        if (2..<5).contains(hour), let g = take(.yawn, now, d) { return g }
+        // Giocoliere: con tre o più al lavoro, in media dopo due ore.
+        if ss.filter({ $0.state == .working }).count >= 3, chance < 1.0 / 480 { return take(.juggle, now, d) }
         return nil
     }
-    /// Sotto Natale, se la scuoti, è una palla di neve.
-    static func shaken(_ now: Date = Date()) -> Gag {
+    /// Sotto Natale, se la scuoti, è una palla di neve (una volta al giorno). Se no le gira la testa.
+    static func shaken(_ now: Date = Date(), store d: UserDefaults = .standard) -> Gag? {
         let c = Calendar.current.dateComponents([.month, .day], from: now)
-        return (c.month == 12 && c.day! >= 8) || (c.month == 1 && c.day! <= 6) ? .snow : .dizzy
+        if (c.month == 12 && c.day! >= 8) || (c.month == 1 && c.day! <= 6), Gag.snow.isOn,
+           !Calendar.current.isDate(Date(timeIntervalSince1970: last(.snow, d)), inSameDayAs: now) {
+            d.set(now.timeIntervalSince1970, forKey: "gagAt.snow")
+            return .snow
+        }
+        return Gag.dizzy.isOn ? .dizzy : nil
     }
 }

@@ -1,4 +1,4 @@
-// Gli effetti a tutto schermo, in Metal. Ogni funzione f_<scena> restituisce luce premoltiplicata:
+// Gli effetti a tutto schermo, in Metal. Ogni funzione restituisce luce premoltiplicata:
 // colore più alto dell'alpha = luce che si aggiunge a quello che c'è sotto; alpha = quanto lo copre.
 let stageShaders = """
 #include <metal_stdlib>
@@ -114,111 +114,124 @@ fragment float4 f_dawn(V in [[stage_in]], constant In &u [[buffer(0)]]) {
     return done(glow(l * e, .62), in.pos, u);
 }
 
-// ---- tramonto: il sole esce dalla sfera, attraversa lo schermo e si spegne sotto il bordo
+// ---- tramonto: la sfera è il sole. La luce corre lungo i bordi dello schermo e si scalda; il centro resta libero.
 fragment float4 f_sunset(V in [[stage_in]], constant In &u [[buffer(0)]]) {
-    float2 p = in.pos.xy / u.scale;
-    float t = u.time, W = u.size.x, H = u.size.y, m = min(W, H);
-    float env = ss(0, 3.5, t) * (1 - ss(u.dur - 5, u.dur, t));
-    float go = ss(.3, 12, t), sink = ss(9.5, u.dur - 3.5, t);
-    float r = mix(14, m * .25, ss(.5, 12, t));
-    float2 end = float2(mix(u.center.x, W * .5, .78), H - r * 1.25);
-    float2 c = mix(u.center, end, float2(go, go * go * (1.6 - .6 * go)));
-    c.y += r * 2.25 * sink;
-    // scendendo si allarga e si schiaccia, come sull'orizzonte
-    float2 q = p - c; q.x /= 1 + 1.7 * sink; q.y /= 1 - .22 * sink;
-    float shim = (vn(float2(p.y / 26 - t * .7, u.seed)) - .5) * 7 * sink;
-    q.x += shim;
-    float d = length(q), up = saturate(.5 - .5 * q.y / max(d, 1.0));   // 1 sopra, 0 sotto
-    // nucleo: netto sotto, sfumato sopra
-    float soft = mix(r * .03 + 1.5, r * .95, smoothstep(.25, 1.0, up));
-    float core = 1 - smoothstep(-soft, soft * .55, d - r);
-    float breathe = 1 + .03 * sin(t * .9);
-    float hot = exp(-max(d - r * .8, 0.0) / (r * .62 * breathe));
-    float wide = exp(-max(d - r, 0.0) / (r * 1.9 * breathe));
-    float3 yellow = mix(float3(1, .90, .34), float3(1, .78, .26), sink);
-    float3 orange = mix(float3(1, .42, .08), float3(.95, .24, .07), sink);
-    float3 red = mix(float3(.72, .16, .04), float3(.46, .07, .16), sink);
-    // l'aria: caldo vicino al sole, bruno e poi viola lontano. Pochissimo, per continuare a leggere.
-    float low = ss(0, 1, p.y / H);
-    float haze = fbm(p / 520 + float2(t * .02, t * .012));
-    float3 air = mix(float3(.30, .06, .16), float3(.62, .20, .05), low * (.6 + .5 * haze));
-    float edge = length((p / u.size - .5) * float2(1.15, 1.25));
-    float cover = (.07 + .13 * low + .19 * ss(.35, .85, edge)) * (.75 + .5 * haze);
-    float4 o = float4(air * cover * 1.25, cover);
-    // la luce radente che entra: fasci larghi e lentissimi
-    float ang = atan2(p.x - c.x, c.y - p.y);
-    float rays = pow(vn(float2(ang * 5 + t * .05, t * .06 + u.seed)), 2.0) * exp(-d / (H * .75)) * ss(r, r * 2.4, d) * ss(70, 190, r);
-    float3 l = red * wide * .46 + orange * hot * .50 + float3(1, .60, .25) * rays * .34;
-    o = over(glow(l, .80), o);
-    o = over(float4(yellow * mix(1.0, u.boost, .6) * core * .74, core * .60), o);
+    float2 p = in.pos.xy / u.scale; float t = u.time;
+    float D = u.dur, far = length(max(u.center, u.size - u.center));
+    float env = ss(0, 1.6, t) * (1 - ss(D - 5.5, D, t));
+    float late = ss(D * .30, D - 2, t);                                  // da oro a rosa a viola
+    float d = length(p - u.center), near = d / far;
+    // il bordo, con gli angoli tondi come lo schermo
+    float rad = 26; float2 q = abs(p - u.size * .5) - u.size * .5 + rad;
+    float edge = -(length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - rad);
+    // la luce parte dal sole e si allarga; alla fine si ritira verso di lui
+    float R = far * 1.25 * (1 - exp(-.62 * t)) * (1 - .75 * ss(D - 6, D, t));
+    float lit = 1 - ss(R * .45, R + 60, d);
+    float flow = fbm(float2(d / 210 - t * .22, u.seed + p.y / 700)) ;
+    float w = mix(30, 9, ss(0, .75, near)) * (.72 + .55 * flow) * (.94 + .06 * sin(t * 1.1));
+    float band = exp(-edge / w), line = exp(-edge / 2.2), veil = exp(-edge / (w * 3.4));
+    float k = saturate(near * 1.15 + late * .55 + (flow - .5) * .22);
+    float3 c0 = float3(1, .83, .34), c1 = float3(1, .50, .14), c2 = float3(.98, .27, .22), c3 = float3(.66, .22, .52);
+    float3 col = k < .33 ? mix(c0, c1, k / .33) : (k < .66 ? mix(c1, c2, (k - .33) / .33) : mix(c2, c3, (k - .66) / .34));
+    float strength = mix(1.0, .55, ss(0, .9, near));
+    float3 l = col * (band * .52 + veil * .15) * strength + mix(col, float3(1, .92, .68), .45) * line * .50 * strength;
+    // l'alone intorno al sole
+    float halo = exp(-max(d - 22, 0.0) / 34) * .62 + exp(-max(d - 22, 0.0) / 120) * .20;
+    float4 o = glow(l * lit, .86);
+    o = over(glow(mix(float3(1, .72, .22), float3(1, .36, .26), late) * halo * mix(1.0, u.boost, .4), .80), o);
     return done(o * env, in.pos, u);
 }
 
-// ---- crepa: il vetro dello schermo si rompe intorno alla sfera, poi si salda con l'oro
-struct Cell { float edge; float2 id; float2 to; };
-// Punti disposti a raggiera, ma celle calcolate nel piano: i bordi restano dritti, come nel vetro.
-float2 shardAt(float2 id, float N, float seed) {
-    float2 k = h2(float2(fmod(id.x + 4 * N, N), id.y) + seed);
-    float a = (id.x + .5 + (k.x - .5) * .95 + .5 * fmod(abs(id.y), 2.0)) / N * 2 * PI - PI;
-    float rr = 20 * (exp((id.y + .5 + (k.y - .5) * .85) / 1.2) - 1);
-    return float2(cos(a), sin(a)) * rr;
-}
-Cell shards(float2 v, float seed) {
-    float r = length(v), N = 17;
-    float2 i = floor(float2((atan2(v.y, v.x) / (2 * PI) + .5) * N, log(r / 20 + 1) * 1.2));
-    float2 best = 0, bid = 0; float md = 1e9;
-    for (int y = -2; y <= 2; y++) for (int x = -2; x <= 2; x++) {
-        float2 id = i + float2(x, y); if (id.y < 0) continue;
-        float2 o = shardAt(id, N, seed) - v; float dd = dot(o, o);
-        if (dd < md) { md = dd; best = o; bid = float2(fmod(id.x + 4 * N, N), id.y); }
-    }
-    float e = 1e3;
-    for (int y = -2; y <= 2; y++) for (int x = -2; x <= 2; x++) {
-        float2 id = i + float2(x, y); if (id.y < 0) continue;
-        float2 o = shardAt(id, N, seed) - v, k = o - best;
-        if (dot(k, k) > 1) e = min(e, dot(.5 * (o + best), normalize(k)));
-    }
-    return { e, bid, best };
-}
+// ---- queste le disegnano i pezzetti di Physics: qui solo l'aria intorno
 fragment float4 f_crack(V in [[stage_in]], constant In &u [[buffer(0)]]) {
-    float2 p = in.pos.xy / u.scale, v = p - u.center;
-    float r = length(v), t = u.time;
-    if (r > 620) return 0;
-    float seed = floor(u.seed) + 1;
-    // tre colpi, ognuno più largo
-    float reach = 105 * ss(0, .05, t) + 135 * ss(.34, .40, t) + 330 * ss(.78, .90, t);
-    Cell c = shards(v, seed);
-    float h = h1(c.id + seed), hb = h1(c.id * 1.7 + 4 + seed);
-    float lim = reach * (.55 + .5 * h);
-    float in_ = 1 - ss(lim - 6, lim + 3, r);
-    float far = 1 - ss(170, 560, r);
-    // l'oro parte da fuori e torna verso la sfera
-    float goldR = 600 * (1 - ss(2.5, 3.7, t));
-    float gold = ss(goldR - 20, goldR + 20, r);
-    float heal = 1 - ss(4.0, 5.5, t);
-    float broken = in_ * (1 - gold);
-    // ogni scheggia riflette a modo suo, e il riflesso si muove
-    float lit = dot(normalize(float2(h - .5, hb - .5) + .001), c.to / (length(c.to) + 50));
-    float tilt = (h - .5) + .22 * sin(t * 1.3 + h * 20) + .25 * lit;
-    float face = broken * (.35 + .65 * far);
-    float4 o = float4(float3(saturate(tilt)) * .20 * face, abs(tilt) * .20 * face);
-    float glint = pow(saturate(1 - abs(fract(h * 3 + t * .35 + dot(v, float2(.0012, .0019))) - .5) * 9), 2.0);
-    o = over(glow(float3(.85, .92, 1) * glint * .28 * face, .8), o);
-    // la crepa: filo chiaro, ombra accanto
-    float w = mix(1.25, .45, ss(40, 480, r)) * (.6 + .8 * hb);
-    float ln = 1 - ss(w * .4, w * .4 + 1, c.edge);
-    float shade = (1 - ss(w, w + 3.2, c.edge)) * .5;
-    o = over(float4(0, 0, 0, shade * broken), o);
-    o = over(float4(float3(.94, .97, 1) * ln, ln) * broken * (.45 + .5 * far), o);
-    // luce a ogni colpo, che corre lungo le crepe
-    float hit = exp(-t * 11) + step(.36, t) * exp(-(t - .36) * 11) + step(.82, t) * 1.5 * exp(-(t - .82) * 8);
-    o = over(glow(float3(1, .72, .74) * hit * (exp(-r / 60) * .7 + exp(-c.edge / 3) * in_ * exp(-r / 230) * .8) * u.boost, .6), o);
-    // oro
-    float g = in_ * gold * heal, seam = exp(-c.edge / 5.5), hotG = gauss(r - goldR, 34) * ss(2.5, 2.7, t) * in_;
-    float3 au = float3(1, .66, .20) * seam * .42 + float3(1, .90, .58) * ln * 1.0 * u.boost;
-    au *= .75 + .25 * sin(r * .03 - t * 5);
-    o = over(glow(au * g * (.5 + .5 * far) + float3(1, .82, .42) * hotG * (seam * 1.1 + .06) * u.boost, .85), o);
-    return done(o, in.pos, u);
+    float d = length(in.pos.xy / u.scale - u.center), t = u.time, l = 0;
+    float b[3] = { .02, .42, .95 };
+    for (int i = 0; i < 3; i++) if (t > b[i]) l += exp(-(t - b[i]) * 16) * (.25 + .2 * i);
+    return done(glow(float3(.92, .96, 1) * l * exp(-d / 46), .6), in.pos, u);
+}
+fragment float4 f_juggle(V in [[stage_in]], constant In &u [[buffer(0)]]) { return 0; }
+fragment float4 f_snow(V in [[stage_in]], constant In &u [[buffer(0)]]) {
+    float2 p = in.pos.xy / u.scale; float t = u.time;
+    float k = ss(0, 3, t) * (1 - ss(u.dur - 6, u.dur, t)) * (.05 + .06 * ss(.1, 1, p.y / u.size.y));
+    return done(float4(float3(.42, .52, .74) * k, k), in.pos, u);
+}
+
+struct Sprite { float2 pos, half_; float angle, kind, a, b; float4 color; };
+struct SV { float4 pos [[position]]; float2 uv; float2 half_ [[flat]]; float angle [[flat]], kind [[flat]], a [[flat]], b [[flat]]; float4 color [[flat]]; };
+vertex SV spriteVertex(uint v [[vertex_id]], uint i [[instance_id]], constant Sprite *s [[buffer(1)]], constant In &u [[buffer(0)]]) {
+    Sprite q = s[i];
+    float2 c = float2(v & 1, v >> 1) * 2 - 1;
+    float2 l = c * (q.half_ + 1.5);
+    float cs = cos(q.angle), sn = sin(q.angle);
+    float2 p = (q.pos + float2(l.x * cs - l.y * sn, l.x * sn + l.y * cs)) / u.size * 2 - 1;
+    return { float4(p.x, -p.y, 0, 1), l, q.half_, q.angle, q.kind, q.a, q.b, q.color };
+}
+fragment float4 spriteFragment(SV in [[stage_in]], constant In &u [[buffer(0)]]) {
+    float2 l = in.uv, n = l / in.half_; float px = 1 / u.scale;
+    if (in.kind < .5) {                                                   // fiocco: un batuffolo irregolare
+        float core = max(in.half_.x - in.half_.y, 0.0);
+        float d = length(float2(max(abs(l.x) - core, 0.0), l.y)) / in.half_.y;
+        d += (vn(l / max(in.half_.y * .55, .6) + in.b) - .5) * .5 * (1 - in.a);
+        float soft = mix(.62, .95, in.a);
+        float m = 1 - ss(1 - soft, 1, d);
+        float a = m * in.color.a * u.fade;
+        return float4(mix(float3(.80, .86, .97), float3(1), ss(.1, .7, m)) * a, a);
+    }
+    if (in.kind < 1.5) {                                                  // pallina: opale, con i colori che rotolano con lei
+        float r = length(n); if (r > 1.12) return 0;
+        float R = min(in.half_.x, in.half_.y), cover = 1 - ss(1 - px * 1.2 / R, 1 + px * .4 / R, r);
+        float cs = cos(in.angle), sn = sin(in.angle);
+        float2 w = float2(n.x * cs - n.y * sn, n.x * sn + n.y * cs);        // di nuovo dritta: la luce non ruota
+        float z = sqrt(max(1 - r * r, 0.0));
+        float ca = cos(in.a), sa = sin(in.a);
+        float2 m = float2(w.x * ca + w.y * sa, -w.x * sa + w.y * ca) * (1 + .35 * (1 - z));
+        float3 col = in.color.rgb, deep = col * float3(.42, .36, .50);
+        float3 warm = mix(col.brg, float3(1, .8, .9), .35);
+        float v1 = vn(m * 1.7 + in.b * 5 + .5), v2 = vn(m * 2.6 + 9 + in.b * 3);
+        float3 c = mix(col, float3(1), .30);
+        c = mix(c, warm, ss(.50, .85, v1) * .75);
+        c = mix(c, mix(col, float3(1), .75), ss(.55, .9, v2) * .8);
+        float lamb = saturate(dot(float3(w, z), normalize(float3(-.42, -.72, .62))));
+        c = mix(deep, c, .34 + .66 * ss(0, .85, lamb));
+        c += float3(1) * .18 * pow(1 - z, 3.0) * saturate(.6 - w.y);        // il bordo prende la luce dall'alto
+        c += col * .20 * ss(.45, 1, w.y) * (1 - z);                          // e un po' rimbalza da sotto
+        c = mix(c, float3(1), .50 * exp(-dot(w - float2(-.30, -.46), w - float2(-.30, -.46)) / .055));
+        return float4(saturate(c) * cover, cover) * u.fade;
+    }
+    if (in.kind < 2.5) {                                                  // ombra
+        float a = exp(-dot(n, n) * 2.6) * ss(1.1, .7, length(n)) * in.color.a * u.fade;
+        return float4(in.color.rgb * a, a);
+    }
+    if (in.kind < 3.5) {                                                  // crepa: un taglio sottile, un lato chiaro e uno in ombra
+        float w = in.a * .5, dx = max(abs(l.x) - in.b, 0.0), side = l.y * in.color.z;
+        float dl = length(float2(dx, l.y));
+        float hair = 1 - ss(w - px * .5, w + px * .9, dl);
+        float light = hair * (.24 + .72 * in.color.x + .6 * in.color.y);
+        float dark = (1 - ss(0, 1.5 + w, length(float2(dx, side + .9)))) * .34;
+        float4 o = float4(0, 0, .02, 1) * dark;
+        o = over(float4(float3(.95, .975, 1) * light, saturate(light)), o);
+        o = over(glow(float3(.75, .86, 1) * exp(-dl / 1.8) * (in.color.x * .13 + in.color.y * .3), .7), o);
+        return o * in.color.w * u.fade;
+    }
+    float2 q = abs(l); float d = q.x * .8 + q.y;                          // scheggia che luccica girando
+    float a = (1 - ss(in.b - .4, in.b + .5, d)) * (.25 + .75 * in.a) * in.color.a * u.fade;
+    return float4(float3(.93, .97, 1) * a, a);
+}
+
+struct Drift { float2 pos; float depth, alpha; };
+struct DV { float4 pos [[position]]; float2 p; float depth, up, alpha; };
+vertex DV driftVertex(uint v [[vertex_id]], constant Drift *s [[buffer(1)]], constant In &u [[buffer(0)]]) {
+    Drift q = s[v / 2]; float top = (v & 1) ? q.depth + 1.5 : 0;
+    float2 p = float2(q.pos.x, q.pos.y - top), c = p / u.size * 2 - 1;
+    return { float4(c.x, -c.y, 0, 1), p, q.depth, top, q.alpha };
+}
+fragment float4 driftFragment(DV in [[stage_in]], constant In &u [[buffer(0)]]) {
+    float grain = vn(in.p * .9) * .7 + vn(in.p * .33) * .9;
+    float m = (1 - ss(in.depth - 1.0 + grain, in.depth + .4 + grain, in.up)) * ss(.15, 1.4, in.depth);
+    float under = 1 - ss(0, max(in.depth, 1.0), in.up);
+    float3 c = mix(float3(1), float3(.74, .81, .93), under * .75) - (vn(in.p * 1.6) - .5) * .05;
+    float a = m * .96 * in.alpha * u.fade;
+    return float4(c * a, a);
 }
 
 // ---- impaziente: ogni colpo fa tremare la luce sul vetro
@@ -244,79 +257,30 @@ fragment float4 f_knock(V in [[stage_in]], constant In &u [[buffer(0)]]) {
     return done(glow(l, .66), in.pos, u);
 }
 
-// ---- sbadiglio: le palpebre dello schermo si fanno pesanti
+// ---- sbadiglio: palpebre vere. Quella sopra fa quasi tutto il lavoro, pesa, scappa giù e si riprende.
+float blink(float t, float c, float w) { return exp(-pow(abs(t - c) / w, 3.0)); }
 fragment float4 f_yawn(V in [[stage_in]], constant In &u [[buffer(0)]]) {
-    float2 p = in.pos.xy / u.scale / u.size; float t = u.time, H = u.size.y;
-    // cala, si riprende, cala di più, poi si sveglia di scatto
-    float L = .20 * ss(1.6, 3.3, t) - .13 * ss(3.4, 4.0, t) + .22 * ss(4.2, 5.7, t) - .06 * ss(5.75, 6.05, t) + .14 * ss(6.1, 7.2, t);
-    L *= 1 - ss(7.28, 7.46, t);
-    float x = p.x * 2 - 1, bow = x * x * .20;
-    float top = L * 1.12 + bow * saturate(L * 4) - .10 * (1 - saturate(L * 8));
-    float bot = L * .74 + bow * .7 * saturate(L * 4) - .10 * (1 - saturate(L * 8));
-    float soft = .16;
-    float lid = max(ss(soft, -soft * .5, p.y - top), ss(soft, -soft * .5, (1 - p.y) - bot)) * saturate(L * 9);
-    float cover = lid * .66 + .12 * saturate(L * 3);
-    float3 c = float3(.030, .012, .050) + float3(.16, .06, .14) * lid * (1 - lid) * 2;
-    float4 o = float4(c * cover, cover);
-    // il lampo di quando si riapre
-    float a = t - 7.36;
-    if (a > 0) o = over(glow(float3(.75, .82, 1) * .16 * exp(-6 * a), .7), o);
-    return done(o, in.pos, u);
-}
-
-// ---- giocoliere: lancia sfere di luce per tutto lo schermo e le riprende
-fragment float4 f_juggle(V in [[stage_in]], constant In &u [[buffer(0)]]) {
-    float2 p = in.pos.xy / u.scale; float t = u.time, W = u.size.x, H = u.size.y;
-    bool below = u.center.y > H * .5;                        // sfera in basso: le lancia in aria
-    float dirX = u.center.x > W * .5 ? -1 : 1, room = max(u.center.x, W - u.center.x);
-    if (abs(u.center.x - W * .5) < W * .12) { room = W * .5; }
-    float floorY = H - 13;
-    float3 fire[5] = { float3(.45, .62, 1), float3(1, .68, .28), float3(.36, .95, .72), float3(1, .42, .62), float3(.72, .52, 1) };
-    float4 o = 0; float3 l = 0;
-    for (int i = 0; i < 5; i++) {
-        float period = 2.5, off = .38 * i, last = 2 - (i > 2 ? 1 : 0);
-        float T = (t - .25 - off * 1.25) / period;
-        if (T < 0 || T > last + 1) continue;
-        float lap = floor(T), f = T - lap;
-        float side = abs(u.center.x - W * .5) < W * .12 ? (fmod(i + lap, 2.0) < .5 ? 1 : -1) : dirX;
-        float reach = side * room * (.34 + .52 * h1(float2(i * 3.1, lap + 2)));
-        float hx = h1(float2(i, lap)) * .25;
-        float2 pos = 0, prev = 0; float glowA = 0, trail = 0;
-        for (int j = 0; j < 8; j++) {
-            float g = max(f - j * .016, 0.0);
-            float arc = sin(PI * g) * (1 - hx * sin(2 * PI * g));
-            float k = 1 - abs(2 * g - 1);
-            float y = below ? u.center.y - (u.center.y - 40) * (.72 + .28 * hx * 4) * 4 * g * (1 - g)
-                            : u.center.y + (floorY - 17 - u.center.y) * k * k;
-            float2 q = float2(u.center.x + reach * arc, y);
-            if (j == 0) { pos = q; prev = q; glowA = exp(-length(p - q) / 34); if (length(p - q) > 420) break; continue; }
-            float2 ab = q - prev, ap = p - prev;                 // tratto per tratto, così la scia non fa i puntini
-            float m = saturate(dot(ap, ab) / max(dot(ab, ab), .01)), age = (j - 1 + m) / 7;
-            float dd = length(ap - ab * m), w = 12 * (1 - age) + 1;
-            trail = max(trail, exp(-dd * dd / (w * w)) * (1 - age) * (1 - age));
-            prev = q;
-        }
-        float born = ss(0, .05, f) * (1 - ss(.95, 1, f));
-        float3 col = fire[i];
-        l += col * (trail * .75 + glowA * .5) * born;
-        // la sfera: latte, colore e una luce che gira
-        float2 b = p - pos; float R = 17 * (.6 + .4 * born), r = length(b);
-        float ball = (1 - ss(R - .8, R + .8, r)) * born;
-        float3 milk = mix(col, float3(1), .55 - .45 * saturate((b.x * .4 + b.y) / R * .5 + .5) + .25 * vn(b / 8 + t * 2 + i * 7));
-        milk += float3(1) * exp(-length(b + float2(5, 6.5)) / 4) * .5 * u.boost;
-        o = over(float4(milk * ball, ball), o);
-        if (!below) {        // il rimbalzo: il bordo si accende
-            float a = f - .5;
-            if (a > 0) {
-                float s = a * period, dx = abs(p.x - (u.center.x + reach * (1))), dy = H - p.y;
-                l += col * exp(-7 * s) * exp(-dy / 9) * gauss(dx, 40 + 520 * s) * 1.1 * u.boost;
-                l += col * exp(-5 * s) * gauss(length(float2(dx, dy)) - 420 * s, 4 + 26 * s) * .7;
-            }
-        }
-        float back = f > .5 ? (1 - f) * period : f * period;  // parte e torna: la sfera grande brilla
-        l += col * exp(-back * 9) * exp(-length(p - u.center) / 34) * .8;
-    }
-    return done(over(o, glow(l, .80)), in.pos, u);
+    float2 p = in.pos.xy / u.scale / u.size; float t = u.time;
+    // quanto è chiuso l'occhio
+    float L = .40 * ss(2.3, 4.3, t) - .20 * ss(4.35, 4.72, t) + .44 * ss(4.95, 6.75, t) - .10 * ss(6.78, 6.95, t) + .12 * ss(6.98, 7.18, t);
+    L *= 1 - ss(7.22, 7.36, t);
+    L += .62 * blink(t, 7.72, .085) + .40 * blink(t, 8.02, .07);
+    if (L < .002) return 0;
+    float x = (p.x - .5) * 2 + .06;
+    // la forma a mandorla: l'arco si appiattisce mentre scende
+    float arch = pow(abs(x), 2.2);
+    float up = -.34 + L * 1.02 + arch * (.06 + .13 * L) + (vn(float2(p.x * 3, 2)) - .5) * .015;
+    float dn = 1.22 - L * .34 - arch * (.04 + .08 * L);
+    // penombra larga: l'occhio non mette a fuoco la propria palpebra
+    float su = .40 - .06 * L, sd = .34;
+    float a = 1 - smoothstep(-su * .25, su, p.y - up), b = 1 - smoothstep(-sd * .25, sd, dn - p.y);
+    a = a * a * (1.6 - .6 * a); b = b * b;
+    float lid = 1 - (1 - a) * (1 - b * .8);
+    float cover = lid * .56 + .07 * saturate(L * 1.4);
+    // la luce che passa attraverso la pelle, solo sul margine
+    float rim = lid * (1 - lid) * 4;
+    float3 c = mix(float3(.030, .016, .022), float3(.085, .040, .045), rim * .8);
+    return done(float4(c * cover, cover), in.pos, u);
 }
 
 // ---- giramento di testa: la luce intorno alla sfera fa il vortice
@@ -330,36 +294,4 @@ fragment float4 f_dizzy(V in [[stage_in]], constant In &u [[buffer(0)]]) {
     return done(glow(c * arm * e * .95, .62), in.pos, u);
 }
 
-// ---- palla di neve: hai scosso lo schermo, e nevica
-fragment float4 f_snow(V in [[stage_in]], constant In &u [[buffer(0)]]) {
-    float2 p = in.pos.xy / u.scale; float t = u.time, H = u.size.y;
-    float env = ss(0, .7, t) * (1 - ss(u.dur - 3, u.dur, t));
-    float gust = exp(-.55 * t);
-    float cold = (.10 + .10 * ss(.2, 1, p.y / H)) * env;
-    float4 o = float4(float3(.10, .16, .34) * cold, cold);
-    float light = 0;
-    for (int L = 0; L < 5; L++) {
-        float z = L / 4.0, g = mix(38, 150, z * z), rad = mix(1.0, 5.2, z * z), vel = mix(34, 125, z);
-        float2 q = p;
-        q.y -= t * vel + 150 * (1 - gust) * z;
-        q.x += sin(t * .7 + p.y * .006 + L * 2) * mix(8, 26, z) + 300 * (z * .7 + .3) * gust * sin(t * 6.5 + p.y * .004 + L);
-        float2 id = floor(q / g);
-        {
-            float2 c = id, k = h2(c + L * 13.7 + u.seed);
-            float here = step(.38, h1(c + 31.0 + L));
-            float2 o2 = (c + .24 + .52 * k) * g; o2.x += sin(t * (1 + k.x) + k.y * 6.3) * g * .14;
-            float rr = rad * (.6 + .6 * k.y), dd = length(q - o2);
-            float blur = L == 4 ? rr * .9 : .9;                 // quelli vicini sono fuori fuoco
-            light += (1 - ss(rr - blur * .6, rr + blur, dd)) * here * (L == 4 ? .45 : mix(.55, .95, z));
-        }
-    }
-    light = saturate(light) * env;
-    // si posa sul bordo in basso
-    float hill = 26 * ss(1.5, 11, t) * (.62 + .5 * vn(float2(p.x / 120, u.seed)) + .16 * vn(float2(p.x / 21, 3)));
-    float pile = ss(H - hill - 1.5, H - hill + 2.5, p.y) * (1 - ss(u.dur - 2.6, u.dur - .4, t)) * step(.5, hill);
-    float shadeP = .80 + .20 * ss(26, 0, p.y - (H - hill));
-    o = over(float4(float3(.96, .98, 1) * light, light), o);
-    o = over(float4(float3(.93, .96, 1) * shadeP * pile, pile) * .96, o);
-    return done(o, in.pos, u);
-}
 """
