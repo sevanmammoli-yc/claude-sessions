@@ -878,6 +878,7 @@ final class UIState: ObservableObject {
     @Published var nightAt: Date?          // quando l'hai accesa o spenta
     var onNight: ((Bool) -> Void)?
     @Published var gag: Gag.Play?          // la sorpresa in corso
+    @Published var kick: Date?             // l'ultimo colpo che la sorpresa ha dato alla sfera
     @Published var squash: CGFloat = 0     // schiacciata contro un bordo, lungo l'angolo qui sotto
     var squashAngle = 0.0
     /// Il colore con cui la sfera spenta si sveglia: cambia a ogni clic.
@@ -1279,6 +1280,7 @@ struct Dot: View {
     var poke: Date? = nil          // clic per gioco: si schiaccia e rimbalza come una gelatina
     var wake: SState = .working    // il colore con cui si sveglia se dorme
     var gag: Gag.Play? = nil
+    var kick: Date? = nil
     var night = false
     var nightAt: Date? = nil
     var world: World? = nil        // solo per le anteprime; di base quello scelto
@@ -1307,7 +1309,7 @@ struct Dot: View {
             let jelly: CGFloat = pk >= 0 && pk < 1.2 ? CGFloat(0.17 * exp(-5 * pk) * sin(24 * pk)) : 0
             let pokeColor = (state ?? wake).accent
             let ge = gag.map { tl.date.timeIntervalSince($0.at) } ?? 99
-            let pose = Pose(gag?.gag, ge)
+            let pose = Pose(gag?.gag, ge, kick: kick.map { tl.date.timeIntervalSince($0) } ?? 99)
             let ne = nightAt.map { tl.date.timeIntervalSince($0) } ?? 99
             let moon = night ? ease(1.68, 2.1, ne) : 1 - ease(0.02, 0.4, ne)
             let gulp = breath(ne)
@@ -1810,7 +1812,7 @@ struct OverlayView: View {
         let pad = ui.expanded ? L.pad : 0
         let lead = store.sessions.first
         let dot = Dot(state: lead?.state, seed: lead?.id ?? "empty", change: store.change, poke: ui.poke, wake: ui.wake,
-                      gag: ui.gag, night: ui.night, nightAt: ui.nightAt, hand: hand)
+                      gag: ui.gag, kick: ui.kick, night: ui.night, nightAt: ui.nightAt, hand: hand)
         return HStack(spacing: 0) {
             if ui.leading { dot }
             if ui.expanded {
@@ -2596,11 +2598,15 @@ final class Controller: NSObject {
             guard !ui.expanded, !dragging else { return }
             side = knock()
         }
-        ui.gag = p
-        stage.play(g.scene, from: c, side: side, screen: screen, below: panel)
-        DispatchQueue.main.asyncAfter(deadline: .now() + g.duration) { [weak self] in
+        ui.gag = p; ui.kick = nil
+        // Una pallina per ogni sessione al lavoro.
+        let balls = min(max(store.sessions.filter { $0.state == .working }.count, 3), 7)
+        stage.play(g.scene, from: c, side: side, balls: balls, screen: screen, below: panel, onKick: { [weak self] in
+            guard self?.ui.gag == p else { return }
+            self?.ui.kick = Date()
+        }, onEnd: { [weak self] in
             if self?.ui.gag == p { self?.ui.gag = nil }
-        }
+        })
     }
 
     private func endGag() {
@@ -2797,7 +2803,7 @@ final class Controller: NSObject {
         if lastSide != 0, side != lastSide { turns.append(now) }
         lastSide = side
         turns.removeAll { now - $0 > 1.4 }
-        if turns.count >= 5, ui.gag == nil, Gag.enabled { turns = []; play(Mischief.shaken()) }
+        if turns.count >= 5, ui.gag == nil, Gag.enabled { turns = []; if let g = Mischief.shaken() { play(g) } }
     }
 
     /// Fa scivolare la finestra fino a un punto, rallentando alla fine.
@@ -2824,7 +2830,7 @@ final class Controller: NSObject {
             }
             ui.poke = Date()
             clicks = clicks.filter { Date().timeIntervalSince($0) < 5 } + [Date()]
-            if clicks.count >= 10, ui.gag == nil, Gag.enabled { clicks = []; play(.dizzy) }
+            if clicks.count >= 10, ui.gag == nil, Gag.enabled, Gag.dizzy.isOn { clicks = []; play(.dizzy) }
         case .grab: grabbed()
         case .gag(let g):   // dal menu di prova: chiudo il pannello, poi la vedi sulla sfera
             holdUntil = nil; ui.expanded = false; waitForExit = true
