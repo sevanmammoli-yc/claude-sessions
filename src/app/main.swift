@@ -522,7 +522,7 @@ enum Night {
     static func set(_ v: Bool) {
         UserDefaults.standard.set(v, forKey: key)
         apply()
-        if !v { ack() }   // accendendola nessun suono: lo dice l'onda (NightWave)
+        if !v { ack() }   // accendendola nessun suono: lo dice l'onda (Stage)
     }
 
     /// Tiene sveglio il Mac finché è accesa (lo schermo può spegnersi).
@@ -768,6 +768,8 @@ final class Store: ObservableObject {
     }
     /// Calcolato una volta per ogni giro di load().
     private var frontHostToken: String??
+    /// Quei file pesano 1 MB l'uno: li rileggo solo se sono cambiati, se no le animazioni scattano.
+    private var focusCache: [String: (Date, Double)] = [:]
 
     /// La sessione nella finestra di Claude in primo piano. Le finestre staccate (popout)
     /// si riconoscono dalla posizione salvata dall'app; la finestra principale mostra
@@ -813,12 +815,16 @@ final class Store: ObservableObject {
             }
         }
         var best = (0.0, nil as String?)
-        for (_, u) in files.sorted(by: { $0.0 > $1.0 }).prefix(12) {
-            if let d = try? Data(contentsOf: u),
-               let o = (try? JSONSerialization.jsonObject(with: d)) as? [String: Any] {
-                let f = o["lastFocusedAt"] as? Double ?? 0
-                if f > best.0 { best = (f, u.deletingPathExtension().lastPathComponent) }
+        for (m, u) in files.sorted(by: { $0.0 > $1.0 }).prefix(12) {
+            let f: Double
+            if let c = focusCache[u.path], c.0 == m { f = c.1 }
+            else {
+                guard let d = try? Data(contentsOf: u),
+                      let o = (try? JSONSerialization.jsonObject(with: d)) as? [String: Any] else { continue }
+                f = o["lastFocusedAt"] as? Double ?? 0
+                focusCache[u.path] = (m, f)
             }
+            if f > best.0 { best = (f, u.deletingPathExtension().lastPathComponent) }
         }
         return best.1
     }
@@ -1271,10 +1277,15 @@ struct Dot: View {
     var night = false
     var nightAt: Date? = nil
 
-    /// Prima dell'onda trattiene il fiato, poi scatta. Spegnendo, l'onda le rientra dentro e la gonfia.
+    /// Trattiene il fiato, scatta con l'onda; quando il buio le rientra dentro (1,7 s) lo inghiotte e diventa luna.
     private func breath(_ e: Double) -> CGFloat {
-        if night { return e < 0.2 ? 1 - 0.4 * CGFloat(ease(0, 0.18, e)) : 1 + CGFloat(0.45 * exp(-5 * (e - 0.2)) * cos((e - 0.2) * 15)) }
-        return e < 0.72 ? 1 : 1 + CGFloat(0.35 * exp(-6 * (e - 0.72)) * sin((e - 0.72) * 18))
+        func spring(_ u: Double, _ a: Double, _ w: Double) -> Double { u > 0 ? a * exp(-6.5 * u) * cos(u * w) : 0 }
+        if night {
+            let hold = -0.38 * ease(0, 0.10, e) * (1 - ease(0.10, 0.13, e))
+            let suck = -0.22 * ease(1.05, 1.72, e) * (1 - ease(1.72, 1.76, e))
+            return 1 + CGFloat(hold + suck + (e > 0.12 ? spring(e - 0.12, 0.5, 17) : 0) + (e > 1.74 ? spring(e - 1.74, 0.55, 19) : 0))
+        }
+        return 1 + CGFloat(e < 0.08 ? -0.2 * ease(0, 0.08, e) : spring(e - 0.08, 0.4, 16))
     }
 
     var body: some View {
@@ -1288,7 +1299,7 @@ struct Dot: View {
             let ge = gag.map { tl.date.timeIntervalSince($0.at) } ?? 99
             let pose = Pose(gag?.gag, ge)
             let ne = nightAt.map { tl.date.timeIntervalSince($0) } ?? 99
-            let moon = night ? ease(0.25, 1.2, ne) : 1 - ease(0.3, 0.8, ne)
+            let moon = night ? ease(1.68, 2.1, ne) : 1 - ease(0.02, 0.4, ne)
             let gulp = breath(ne)
             ZStack {
                 Circle().fill(Color(red: 0.07, green: 0.07, blue: 0.08))
@@ -1301,12 +1312,12 @@ struct Dot: View {
                     .frame(width: L.core, height: L.core)
                     .scaleEffect(x: fx.pop * (1 + jelly), y: fx.pop * (1 - jelly))
                     .overlay { if moon > 0 { MoonShade(k: moon, t: t) } }
+                    .overlay { if gag?.gag == .yawn, ge < 9 { YawnMouth(e: ge) } }
                     .scaleEffect(gulp)
                     .rotationEffect(.radians(pose.angle))
                     .scaleEffect(x: pose.sx, y: pose.sy)
                     .offset(x: pose.x, y: pose.y)
                     .opacity(pose.opacity)
-                if let g = gag?.gag, ge < g.duration { Trick(gag: g, e: ge, t: t, state: state, seed: seed) }
                 ring(t: t)
                 if let c = change?.state, fx.flash > 0 {
                     Circle().strokeBorder(c.accent.opacity(fx.flash), lineWidth: 2)
@@ -2444,7 +2455,7 @@ final class Controller: NSObject {
     private var trail: [(t: TimeInterval, p: NSPoint)] = []   // ultimi punti del trascinamento, per la velocità
     private var glide: Timer?
     private var updater: Updater?
-    private let nightSky = NightSky()
+    private let stage = Stage()
     private var mischief = Mischief()
     private var gagTimer: Timer?
     private var home: NSPoint?                       // dove torna dopo aver bussato
@@ -2459,6 +2470,7 @@ final class Controller: NSObject {
             self?.store.setOpen(open)
             if open { self?.stopKnock() }
         }
+        stage.warmUp()
         ui.onNight = { [weak self] on in self?.nightFell(on) }
         store.onFresh = { [weak self] states in self?.sawChanges(states) }
         let size = L.windowSize(maxH: ui.maxH)
@@ -2518,9 +2530,10 @@ final class Controller: NSObject {
         guard !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else { return }
         let c = center
         guard let screen = NSScreen.screens.first(where: { $0.frame.contains(c) }) ?? NSScreen.main else { return }
-        nightSky.play(on: on, from: c, screen: screen, below: panel)
-        if on {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
+        stage.play(on ? .night : .dawn, from: c, screen: screen, below: panel)
+        // Un colpetto sul trackpad quando parte e quando il buio rientra.
+        for d in on ? [0.12, 1.74] : [0.08] {
+            DispatchQueue.main.asyncAfter(deadline: .now() + d) {
                 NSHapticFeedbackManager.defaultPerformer.perform(.levelChange, performanceTime: .now)
             }
         }
@@ -2528,7 +2541,7 @@ final class Controller: NSObject {
 
     private func sawChanges(_ states: [SState]) {
         // Qualcosa ti riguarda davvero: lo scherzo finisce qui.
-        if ui.gag != nil, states.contains(where: { $0 != .done }) { stopKnock(); ui.gag = nil }
+        if ui.gag != nil, states.contains(where: { $0 != .done }) { endGag() }
         guard let g = mischief.saw(states), Gag.enabled else { return }
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.3) { [weak self] in self?.play(g) }   // prima l'errore vero, poi si crepa
     }
@@ -2544,16 +2557,29 @@ final class Controller: NSObject {
 
     private func play(_ g: Gag) {
         let p = Gag.Play(gag: g, at: Date())
-        if g == .knock { guard !ui.expanded, !dragging else { return }; knock() }
+        let c = center
+        guard let screen = NSScreen.screens.first(where: { $0.frame.contains(c) }) ?? NSScreen.main else { return }
+        var side = CGVector.zero
+        if g == .knock {
+            guard !ui.expanded, !dragging else { return }
+            side = knock()
+        }
         ui.gag = p
+        stage.play(g.scene, from: c, side: side, screen: screen, below: panel)
         DispatchQueue.main.asyncAfter(deadline: .now() + g.duration) { [weak self] in
             if self?.ui.gag == p { self?.ui.gag = nil }
         }
     }
 
+    private func endGag() {
+        stopKnock()
+        ui.gag = nil
+        stage.stop()
+    }
+
     /// Impaziente: prende la rincorsa e batte contro il bordo più vicino.
-    private func knock() {
-        guard let vf = (NSScreen.screens.first { $0.frame.contains(center) } ?? NSScreen.main)?.visibleFrame else { return }
+    private func knock() -> CGVector {
+        guard let vf = (NSScreen.screens.first { $0.frame.contains(center) } ?? NSScreen.main)?.visibleFrame else { return .zero }
         stopKnock()
         let c = center, h = L.dot / 2, from = panel.frame.origin, start = Date()
         let sides: [(gap: CGFloat, dx: CGFloat, dy: CGFloat)] = [(vf.maxX - c.x - h, 1, 0), (c.x - h - vf.minX, -1, 0),
@@ -2574,11 +2600,13 @@ final class Controller: NSObject {
         }
         RunLoop.main.add(t, forMode: .common)
         glide = t
+        return CGVector(dx: s.dx, dy: s.dy)
     }
 
     private func stopKnock() {
         guard let h = home else { return }
         home = nil
+        if ui.gag?.gag == .knock, let at = ui.gag?.at, Date().timeIntervalSince(at) < 1.9 { stage.stop() }   // interrotta a metà
         glide?.invalidate(); glide = nil
         panel.setFrameOrigin(h)
         ui.squash = 0
