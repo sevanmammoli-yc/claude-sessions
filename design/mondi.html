@@ -38,6 +38,9 @@ const ACC={working:[104,120,255],waiting:[255,158,46],done:[52,214,150],error:[2
 const SPEC=[[92,140,255],[158,102,255],[255,122,219],[92,224,255]];
 const spec=u=>{u=((u%1)+1)%1*4;const i=floor(u);return mixc(SPEC[i],SPEC[(i+1)%4],u-i)};
 
+/* ---------- Ritmo: il gesto grande al cambio di stato, poi calma e un richiamo ogni tanto (secondi) ---------- */
+const EVERY={waiting:20,error:30,idle:40,twirl:20,knead:4.5};
+
 /* ---------- 1. Personaggi: ogni stato è un tipo diverso, con forma, colore e carattere ---------- */
 const sup=(a,b,n)=>t=>pow(pow(abs(cos(t)/a),n)+pow(abs(sin(t)/b),n),-1/n);
 const SHAPE={
@@ -66,30 +69,30 @@ class Pals{
     let T={x:0,y:0,rot:0,sx:1,sy:1,yaw:0,pitch:0,sat:0},L=EYE.open,R=EYE.open,turn=0,blink=1,rate=0,stiff=130;
     const b=(t+sd)%3.4;blink=1-bump(b,0,.17)-.9*bump(b,.24,.38)*(h1(floor((t+sd)/3.4))>.6);
     if(s==='working'){ // legge a scatti, i petali girano come un ingranaggio, ogni tanto una piroetta
-      const c=u%6.4;rate=1.1+1.6*pow(sin(t*1.7),2);T.sat=1;
-      if(c<5){const q=(c%1.25)/1.25;T.yaw=-.5+floor(q*5)*.26;T.pitch=.2+.05*floor(c/1.25)}else turn=ss(5,6.2,c)*TAU;
-      T.y=.035*sin(t*7);T.rot=.06*sin(t*3.5);T.sy=1+.025*sin(t*7+1);T.sx=1-.025*sin(t*7+1);
-      L=R=EYE.read;if(c>5){L=R=EYE.open;rate=5}
+      const c=u%EVERY.twirl,tw=c>EVERY.twirl-1.3&&!this.calm;rate=.8+.9*pow(sin(t*1.1),2);T.sat=1;
+      if(this.calm){T.yaw=.5*sin(t*.55);T.pitch=.12+.12*sin(t*.37)}else if(!tw){const q=(c%2.2)/2.2;T.yaw=-.5+floor(q*5)*.26;T.pitch=.2+.05*(floor(c/2.2)%3)}else turn=ss(EVERY.twirl-1.3,EVERY.twirl-.1,c)*TAU;
+      const m=this.calm?.35:.8;T.y=.03*m*sin(t*4.4);T.rot=.05*m*sin(t*2.2);T.sy=1+.022*m*sin(t*4.4+1);T.sx=2-T.sy;
+      L=R=EYE.read;if(tw){L=R=EYE.open;rate=5}
     }else if(s==='waiting'){ // ti guarda, inclina la testa, saltella, controlla in giro, ricomincia
-      const c=u%4.6,side=floor(u/4.6)%2?-1:1;L=R=EYE.wide;
+      const c=u%EVERY.waiting,side=floor(u/EVERY.waiting)%2?-1:1;L=R=EYE.wide;
       if(c<1.3){T.rot=.2*side;T.pitch=-.08;T.sy=1.03}
       else if(c<2.5){const h=((c-1.3)%.6)/.6;T.y=-.24*sin(PI*h);T.sy=h<.14||h>.88?.84:1.07;T.sx=2-T.sy;T.pitch=-.12;stiff=420}
       else if(c<3.1){T.yaw=-.6*side;L=R=EYE.open}else if(c<3.7){T.yaw=.6*side;L=R=EYE.open}
-      else{T.pitch=.03;T.sy=.93;T.sx=1.05;T.rot=-.1*side;L=R=EYE.open}
+      else if(c<4.6){T.pitch=.03;T.sy=.93;T.sx=1.05;T.rot=-.1*side;L=R=EYE.open}
+      else{T.rot=.07*sin(t*.7);T.pitch=-.05;T.sy=1+.018*sin(t*1.9);T.sx=2-T.sy;stiff=70}
     }else if(s==='done'){ // salto con giro completo, coriandoli, poi soddisfatto
-      const c=u%7;L=R=EYE.happy;
+      const c=u;L=R=EYE.happy;
       if(c<1.05){T.y=-.42*bump(c,.1,.85);turn=ss(.1,.95,c)*TAU;T.sy=c<.12?.76:c<.7?1.1:.86;T.sx=2-T.sy;stiff=300;if(c<.8)L=R=EYE.open}
       else if(c<3.6){T.rot=.13*sin((c-1)*5)*exp(-(c-1)*.5);T.y=-.05*abs(sin((c-1)*5))}
-      else if(c<5.4){L=R=EYE.open;T.yaw=.25*sin(c*1.6);T.pitch=.02}
-      else T.rot=-.07;
+      else if(c%14>12.4)T.rot=-.07;
+      else{L=R=EYE.open;T.yaw=.2*sin(c*.6);T.pitch=.02;stiff=70}
       T.sy+=.015*sin(t*2.4);
-      if(u>1&&c<.02+dt&&c>=.0)this.pop=t+.3;
     }else if(s==='error'){ // scossa, occhi strizzati, poi si affloscia e fa di no
-      const c=u%3.8;
+      const c=u%EVERY.error;
       if(c<1.1){const k=exp(-c*2.4);T.x=.13*k*sin(c*46);T.rot=.12*k*sin(c*39);L=EYE.hurtL;R=EYE.hurtR;T.sy=1.05;stiff=900}
       else{L=EYE.sadL;R=EYE.sadR;T.sy=.88+.015*sin(t*3);T.sx=1.07;T.rot=-.09;T.pitch=.2;T.y=.05;T.yaw=c>1.8&&c<3.2?.42*sin((c-1.8)*9):0}
     }else{ // dorme; ogni tanto apre un occhio, guarda, e torna giù
-      const c=(u+1)%8;T.sy=.95+.06*sin(t*1.5);T.sx=1.02-.03*sin(t*1.5);T.y=.1;T.pitch=.14;T.rot=.05;L=R=EYE.sleep;blink=1;stiff=60;
+      const c=(u+1)%EVERY.idle;T.sy=.95+.06*sin(t*1.5);T.sx=1.02-.03*sin(t*1.5);T.y=.1;T.pitch=.14;T.rot=.05;L=R=EYE.sleep;blink=1;stiff=60;
       if(c>5&&c<6.8){R=EYE.open;T.yaw=c<5.9?-.35:.35;T.pitch=0;stiff=110}
     }
     if(look){T.yaw+=look.x*.55;T.pitch+=look.y*.4}
@@ -190,18 +193,18 @@ class Matter{
   set(s,t){if(s===this.s)return;this.s=s;this.t0=t;const p=this.p;p._sy=-6;p._y=s==='idle'?1:-3;p._tw=(random()>.5?1:-1)*9;p.yaw=((p.yaw+PI)%TAU+TAU)%TAU-PI;this.morph(this.want(s),.46)}
   step(t,dt,look){const s=this.s,u=t-this.t0,p=this.p;let T={x:0,y:0,rot:0,sx:1,sy:1,yaw:.42,pitch:.3,brk:0,clap:0,puff:0,tw:0},st=130,yk=70,turn=0;
     if(s==='working'){ // si impasta: si raccoglie, salta, ed è già un'altra cosa
-      const c=(u+.9)%1.9,i=floor((u+.9)/1.9);if(i!==this.i){this.i=i;this.done=false}
-      T.yaw=.5+(t-this.t0)*.9;T.pitch=(this.B===1?.85:.42)+.1*sin(t*1.3);T.rot=.1*sin(t*1.1);
-      if(c>1.0&&c<1.22){T.sy=.74;T.sx=1.17;st=300}else if(c>=1.22&&c<1.55){T.sy=1.09;T.sx=.94;T.y=-.1;st=300;if(!this.done){this.done=true;this.n++;this.morph(this.want(s),.42);p._tw=(this.n%2?1:-1)*11}}
+      const c=(u+EVERY.knead-1.2)%EVERY.knead,i=floor((u+EVERY.knead-1.2)/EVERY.knead);if(i!==this.i){this.i=i;this.done=false}
+      T.yaw=.5+(t-this.t0)*.6;T.pitch=(this.B===1?.85:.42)+.1*sin(t*1.3);T.rot=.1*sin(t*1.1);
+      if(c<.22){T.sy=.74;T.sx=1.17;st=300}else if(c<.55){T.sy=1.09;T.sx=.94;T.y=-.1;st=300;if(!this.done){this.done=true;this.n++;this.morph(this.want(s),.42);p._tw=(this.n%2?1:-1)*11}}
       yk=40}
     else if(s==='waiting'){ // suona: due rintocchi, poi si ferma e ti guarda
-      const c=u%3.4,e=c<2?exp(-c*.9):0;T.rot=.62*e*sin(c*8.2);T.clap=-1.25*e*sin(c*8.2-1.1);T.pitch=.16;T.yaw=.3+.2*sin(t*.8);st=420;if(c>2.3&&c<3){T.sy=.93;T.sx=1.05;T.pitch=-.04;T.yaw=0}}
+      const c=u%EVERY.waiting,e=c<4?exp(-c*.9):0;T.rot=.62*e*sin(c*8.2);T.clap=-1.25*e*sin(c*8.2-1.1);T.pitch=.16;T.yaw=.3+.2*sin(t*.8);st=420;if(c>2.3&&c<3){T.sy=.93;T.sx=1.05;T.pitch=-.04;T.yaw=0}}
     else if(s==='done'){ // salto con giro, atterra pesante, poi si pavoneggia
-      const c=u%6.5;T.yaw=.38;T.pitch=.16;if(c<1){T.y=-.34*bump(c,.1,.8);turn=ss(.08,.86,c)*TAU;T.sy=c<.1?.78:c<.62?1.1:.82;T.sx=2-T.sy;st=300}else{T.yaw=.38+.5*sin((c-1)*1.5)*ss(1,2,c);T.rot=.1*sin((c-1)*6)*exp(-(c-1)*1.3);T.y=-.03*abs(sin((c-1)*2.4))}}
+      const c=u;T.yaw=.38;T.pitch=.16;if(c<1){T.y=-.34*bump(c,.1,.8);turn=ss(.08,.86,c)*TAU;T.sy=c<.1?.78:c<.62?1.1:.82;T.sx=2-T.sy;st=300}else{T.yaw=.38+.4*sin((c-1)*.7)*ss(1,2,c);T.rot=.1*sin((c-1)*6)*exp(-(c-1)*1.3);}}
     else if(s==='error'){ // si spezza, trema, prova a ricomporsi, cede di nuovo
-      const c=u%3.6,k=exp(-c*2.8);T.brk=c<2.3?1:.12;T.yaw=.4;T.pitch=.12;if(c<1){T.x=.1*k*sin(c*44);T.rot=.1*k*sin(c*37);st=800}else if(c>2.3){T.x=.018*sin(t*52);T.sy=1.04;st=600}else{T.rot=-.05;T.sy=.95;T.yaw=.4+.3*sin((c-1)*6)*exp(-(c-1)*.8)}}
+      const v=u%EVERY.error,c=v,k=exp(-c*2.8);T.brk=v>EVERY.error-1.3?.12:1;T.yaw=.4;T.pitch=.12;if(c<1){T.x=.1*k*sin(c*44);T.rot=.1*k*sin(c*37);st=800}else if(T.brk<1){T.x=.018*sin(t*52);T.sy=1.04;st=600}else{T.rot=-.05;T.sy=.95;T.yaw=.4+.3*sin((c-1)*6)*exp(-(c-1)*.8)}}
     else{ // dorme come un sasso; ogni tanto si gira dall'altra parte
-      const c=u%7.5,i=floor(u/7.5);T.y=.16;T.pitch=.34;T.yaw=.3+i*PI;T.sy=.97+.05*sin(t*1.4);T.sx=1.01-.03*sin(t*1.4);T.rot=.04;st=60;yk=26;if(c<.8&&i>0){T.rot=-.18*sin(c*8);T.sy=1.05;st=140}}
+      const c=u%EVERY.idle,i=floor(u/EVERY.idle);T.y=.16;T.pitch=.34;T.yaw=.3+i*PI;T.sy=.97+.05*sin(t*1.4);T.sx=1.01-.03*sin(t*1.4);T.rot=.04;st=60;yk=26;if(c<.8&&i>0){T.rot=-.18*sin(c*8);T.sy=1.05;st=140}}
     if(look){T.yaw+=look.x*.8;T.pitch+=look.y*.5}
     for(const k of['x','y','rot','sx','sy'])spring(p,k,T[k],st,2*sqrt(st)*.46,dt);
     spring(p,'yaw',T.yaw,yk,2*sqrt(yk)*.75,dt);spring(p,'pitch',T.pitch,70,12,dt);spring(p,'brk',T.brk,T.brk>.5?380:60,T.brk>.5?13:14,dt);spring(p,'clap',T.clap,300,20,dt);spring(p,'tw',0,90,9,dt);
@@ -222,7 +225,7 @@ class Matter{
 const OP={working:[[214,222,255],[77,84,209],[[107,230,255],[184,140,255],[255,143,219],[92,143,255],[133,255,219]]],waiting:[[255,235,199],[209,107,31],[[255,204,77],[255,140,56],[255,133,148],[255,242,133],[242,97,66]]],done:[[214,255,240],[20,133,122],[[102,255,191],[107,224,255],[204,255,133],[51,204,179],[184,184,255]]],error:[[255,214,222],[173,20,56],[[255,77,92],[255,92,194],[255,133,77],[255,158,184],[184,92,255]]],idle:[[204,204,219],[61,61,79],[[148,153,189],[173,153,194],[153,179,194],[133,140,173],[179,179,204]]]};
 /* ---------- 3. Opale: la sfera di oggi, con il corpo dei personaggi e la luce interna come sguardo ---------- */
 class Opal extends Pals{
-  constructor(s,seed){super(s,seed);this.f={};for(const k of ST)this.f[k]=k===s?1:0;this.rot=0;this.burst=0}
+  constructor(s,seed){super(s,seed);this.calm=true;this.f={};for(const k of ST)this.f[k]=k===s?1:0;this.rot=0;this.burst=0}
   set(s,t){super.set(s,t)}
   step(t,dt,look){const was=this.pop;super.step(t,dt,look);if(was&&!this.pop&&this.s==='done')this.burst=1;this.bits=[];this.burst=max(0,this.burst-dt*1.1);
     const s=this.s;for(const k of ST)this.f[k]=mix(this.f[k],k===s?1:0,1-exp(-dt*9));
@@ -234,7 +237,7 @@ class Opal extends Pals{
     if(this.burst>0){const b=1-this.burst;g.strokeStyle=rgb(mixc(a,[255,255,255],.4),this.burst*.9);g.lineWidth=R*.05*this.burst;g.beginPath();g.arc(0,0,R*(.7+.27*b),0,TAU);g.stroke()}
     g.lineWidth=R*.07;g.lineCap='round';
     if(s==='working'){for(let i=0;i<24;i++){g.strokeStyle=rgb(i>20?[255,255,255]:spec(i/30+.2),i/24);const q=t*5.6+i*.09;g.beginPath();g.arc(0,0,R*.94,q,q+.1);g.stroke()}}
-    else{const b=s==='waiting'?.35+max(0,-p.y)*2.4:s==='error'?exp(-(u%3.8)*2):.2;g.strokeStyle=s==='idle'||s==='done'?'rgba(255,255,255,.22)':rgb(a,min(1,.35+.6*b));g.beginPath();g.arc(0,0,R*.96,0,TAU);g.stroke()}
+    else{const b=s==='waiting'?.35+max(0,-p.y)*2.4:s==='error'?exp(-(u%EVERY.error)*2):.2;g.strokeStyle=s==='idle'||s==='done'?'rgba(255,255,255,.22)':rgb(a,min(1,.35+.6*b));g.beginPath();g.arc(0,0,R*.96,0,TAU);g.stroke()}
     g.restore()}
   gaze(g,r,t){const p=this.p,E=this.e[1],yw=p.yaw+this.turn,cz=cos(yw);if(cz<.05)return;
     const flat=clamp((abs(E[0])-.02)*12),op=mix(clamp(hypot(E[4]-E[0],E[5]-E[1])/.3,.3,1.3)*this.blink,.34,flat),dim=this.s==='idle'?mix(.75,.16,flat):.95;
@@ -243,7 +246,7 @@ class Opal extends Pals{
     const el=(w,h,c,al)=>{g.save();g.scale(w,h);const f=g.createRadialGradient(0,0,0,0,0,r);f.addColorStop(0,rgb(c,al));f.addColorStop(.35,rgb(c,al*.72));f.addColorStop(1,rgb(c,0));g.fillStyle=f;g.beginPath();g.arc(0,0,r,0,TAU);g.fill();g.restore()};
     const fi=OP[this.s][2],mi=OP[this.s][0];
     el(1.15,.55+.6*op,fi[0],.5*dim);el(.8,.24+.56*op,mi,.62*dim);el(.46,.1+.4*op,mixc(mi,[255,255,255],.4),.34*dim);g.restore()}
-  one(g,r,t,s){const[mi,ba,fi]=OP[s],b=s==='waiting'?.5+.5*sin(t*3):s==='error'?exp(-((t-this.t0)%3.8)*2):this.burst,rot=this.rot+this.turn,lit=min(1,s==='idle'?.52:.78+.22*b),sp=1+.12*b+.35*this.burst;
+  one(g,r,t,s){const[mi,ba,fi]=OP[s],b=s==='waiting'?.5+.5*sin(t*1.9):s==='error'?exp(-((t-this.t0)%EVERY.error)*2):this.burst,rot=this.rot+this.turn,lit=min(1,s==='idle'?.52:.78+.22*b),sp=1+.12*b+.35*this.burst;
     g.beginPath();g.arc(0,0,r,0,TAU);g.clip();let f=g.createLinearGradient(-r*.4,-r,r*.3,r);f.addColorStop(.1,rgb(mi));f.addColorStop(1,rgb(ba));g.fillStyle=f;g.fillRect(-r,-r,2*r,2*r);
     const blob=(x,y,q,c,a)=>{const f=g.createRadialGradient(x,y,0,x,y,q);f.addColorStop(0,rgb(c,a));f.addColorStop(1,rgb(c,0));g.fillStyle=f;g.fillRect(-r,-r,2*r,2*r)};
     fi.forEach((c,i)=>{const a=rot*(1.25-.12*i)+i*1.257+.6*sin(t*.4*(.6+.2*i)+i),d=(.3+.34*(.5+.5*sin(t*.4*(.7+.2*i)+i*2)))*sp*r;blob(cos(a)*d,sin(a)*d,r*(.6-.04*i),c,.78*lit)});
