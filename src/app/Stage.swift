@@ -252,6 +252,7 @@ final class Stage: NSObject, CAMetalDisplayLinkDelegate, @unchecked Sendable {
         end?()
         link?.isPaused = true
         window?.orderOut(nil)
+        layer?.drawableSize = CGSize(width: 1, height: 1)   // libera i fotogrammi a tutto schermo (circa 100 MB)
     }
 
     private func run(_ l: CAMetalLayer) {

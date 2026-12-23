@@ -860,8 +860,12 @@ final class Store: ObservableObject {
 
 final class UIState: ObservableObject {
     @Published var expanded = false {
-        didSet { if expanded != oldValue { onExpand?(expanded) } }
+        didSet {
+            if !expanded { settings = false }   // riaprendo trovi le sessioni
+            if expanded != oldValue { onExpand?(expanded) }
+        }
     }
+    @Published var settings = false   // nel pannello ci sono le impostazioni al posto delle sessioni
     var onExpand: ((Bool) -> Void)?
     @Published var leading = false
     @Published var top = true
@@ -909,7 +913,7 @@ enum L {
     /// Quanto può essere alto il pannello su uno schermo con questa altezza utile (barra dei menu e Dock esclusi).
     /// `space` è lo spazio tra la sfera e il bordo opposto dello schermo.
     static func maxPanelH(screen h: CGFloat, space: CGFloat) -> CGFloat {
-        min(max(520, h * 0.7), space - 24)
+        max(min(max(520, h * 0.7), space - 24), settingsH)
     }
 
     /// Quante righe si vedono. nil = tutte, senza scorrere.
@@ -962,6 +966,11 @@ enum L {
         let label = n == 0 ? 0 : recentLabelH + (open ? 0 : recentClosedExtra)
         let rows = ss.isEmpty ? emptyH : (f.active.map { $0 + hintH } ?? ss.reduce(0) { $0 + rowH($1) })
         return headerH + rows + label + f.recents + pad
+    }
+    static var settingsH: CGFloat { headerH + SettingsPanel.height + pad }
+    /// Quanto è alto adesso il pannello aperto.
+    static func openH(_ store: Store, _ ui: UIState) -> CGFloat {
+        ui.settings ? settingsH : panelH(store.sessions, recents: store.recents.count, open: ui.recentsOpen, maxH: ui.maxH)
     }
     static func windowSize(maxH: CGFloat) -> CGSize {
         CGSize(width: panelW + 2 * margin, height: maxH + 2 * margin)
@@ -1760,7 +1769,7 @@ struct OverlayView: View {
         let hA: HorizontalAlignment = ui.leading ? .leading : .trailing
         let align = Alignment(horizontal: hA, vertical: ui.top ? .top : .bottom)
         let w = ui.expanded ? L.panelW : L.dot
-        let h = ui.expanded ? L.panelH(ss, recents: store.recents.count, open: ui.recentsOpen, maxH: ui.maxH) : L.dot
+        let h = ui.expanded ? L.openH(store, ui) : L.dot
         let corner: CGFloat = ui.expanded ? L.corner : L.dot / 2
         let shape = RoundedRectangle(cornerRadius: corner, style: .continuous)
         let dotInset = ui.expanded ? L.pad : 0
@@ -1772,7 +1781,7 @@ struct OverlayView: View {
             ZStack(alignment: align) {
                 shape.fill(L.panelBG.opacity(bare ? 0 : 1))
                 VStack(alignment: hA, spacing: 0) {
-                    if ui.top { header; rows; recents } else { recents; rows; header }
+                    if ui.top { header; content } else { content; header }
                 }
             }
             .frame(width: w, height: h, alignment: align)
@@ -1805,7 +1814,18 @@ struct OverlayView: View {
         .animation(.spring(response: 0.32, dampingFraction: 0.85), value: store.recents)
         .animation(.spring(response: 0.26, dampingFraction: 0.9), value: ui.recentsOpen)
         .animation(.spring(response: 0.3, dampingFraction: 0.7), value: ui.night)
+        .animation(.spring(response: 0.3, dampingFraction: 0.88), value: ui.settings)
         .environment(\.colorScheme, .dark)
+    }
+
+    @ViewBuilder private var content: some View {
+        if ui.expanded && ui.settings {
+            SettingsPanel(onJokes: { onAction(.jokes($0)) })
+                .padding(.horizontal, L.pad)
+                .padding(ui.top ? .bottom : .top, L.pad)
+                .frame(width: L.panelW)
+                .transition(.opacity.animation(.easeOut(duration: 0.14)))
+        } else if ui.top { rows; recents } else { recents; rows }
     }
 
     private var header: some View {
@@ -1823,7 +1843,7 @@ struct OverlayView: View {
             }
             Spacer(minLength: 0)
             if ui.expanded {
-                NightToggle(on: $ui.night)
+                HStack(spacing: 2) { NightToggle(on: $ui.night); GearToggle(on: $ui.settings) }
                     .padding(.trailing, ui.leading ? 0 : 8)
                     .transition(.opacity.animation(.easeOut(duration: 0.12)))
             }
@@ -1843,19 +1863,8 @@ struct OverlayView: View {
             }
         }
         .contextMenu {
-            Picker("Mondo", selection: $world) { ForEach(World.allCases) { Text($0.name).tag($0) } }
-            Toggle("Modalità notte (suoni)", isOn: $ui.night)
-            Divider()
+            Button("Impostazioni") { onAction(.settings) }
             Button("Riporta in alto a destra", action: onResetPosition)
-            Toggle("Apri all'avvio del Mac", isOn: Binding(
-                get: { SMAppService.mainApp.status == .enabled },
-                set: { on in try? on ? SMAppService.mainApp.register() : SMAppService.mainApp.unregister() }))
-            Toggle("Collegata a Claude Code", isOn: Binding(
-                get: { HookSetup.isInstalled() },
-                set: { on in
-                    // fuori dal menu, così la finestra di conferma non si blocca
-                    DispatchQueue.main.async { on ? HookSetup.connectInteractively() : HookSetup.disconnectInteractively() }
-                }))
             if Gag.menu {
                 Menu("Prova una sorpresa") {
                     ForEach(Gag.allCases, id: \.self) { g in Button(g.name) { onAction(.gag(g)) } }
@@ -1950,12 +1959,16 @@ struct OverlayView: View {
         }
         let compact = groups.count >= 2   // con un solo stato la parola aiuta; con più stati basta il colore
         return HStack(spacing: compact ? 11 : 12) {
-            if groups.isEmpty {
+            if ui.settings {
+                Text("Impostazioni")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(.white.opacity(0.9))
+            } else if groups.isEmpty {
                 Text("Nessuna sessione")
                     .font(.system(size: 11, weight: .medium))
                     .foregroundStyle(.white.opacity(0.45))
             }
-            ForEach(groups, id: \.0) { st, n in
+            ForEach(ui.settings ? [] : groups, id: \.0) { st, n in
                 HStack(spacing: 5) {
                     Circle().fill(st.accent)
                         .frame(width: 7, height: 7)
@@ -1985,7 +1998,7 @@ struct OverlayView: View {
     }
 }
 
-enum OverlayAction { case poke, newSession, grab, gag(Gag) }
+enum OverlayAction { case poke, newSession, grab, settings, jokes(Bool), gag(Gag) }
 
 private struct OffsetKey: PreferenceKey {
     static var defaultValue: CGFloat = 0
@@ -2267,7 +2280,7 @@ enum HookSetup {
         if isInstalled() { try? copyHook(); return }
         if UserDefaults.standard.bool(forKey: declinedKey) { return }
         let r = alert("Collegare Claude Sessions a Claude Code?",
-                      "Per mostrarti lo stato delle sessioni, Claude Sessions aggiunge un piccolo programma in ~/.claude/bin e alcuni hook in ~/.claude/settings.json (prima ne fa una copia di backup). Gli altri tuoi hook restano come sono.\n\nPuoi scollegarla quando vuoi dal menu della sfera (clic destro).",
+                      "Per mostrarti lo stato delle sessioni, Claude Sessions aggiunge un piccolo programma in ~/.claude/bin e alcuni hook in ~/.claude/settings.json (prima ne fa una copia di backup). Gli altri tuoi hook restano come sono.\n\nPuoi scollegarla quando vuoi dalla ghiera nel pannello.",
                       buttons: ["Collega", "Non ora"])
         if r == .alertFirstButtonReturn { connectInteractively() }
         else { UserDefaults.standard.set(true, forKey: declinedKey) }
@@ -2698,7 +2711,7 @@ final class Controller: NSObject {
     /// Rettangolo visibile (pallino o pannello) in coordinate schermo.
     private func contentRect() -> NSRect {
         let w = ui.expanded ? L.panelW : L.dot
-        let h = ui.expanded ? L.panelH(store.sessions, recents: store.recents.count, open: ui.recentsOpen, maxH: ui.maxH) : L.dot
+        let h = ui.expanded ? L.openH(store, ui) : L.dot
         let f = panel.frame
         let x = ui.leading ? f.minX + L.margin : f.maxX - L.margin - w
         let y = ui.top ? f.maxY - L.margin - h : f.minY + L.margin
@@ -2803,7 +2816,7 @@ final class Controller: NSObject {
         if lastSide != 0, side != lastSide { turns.append(now) }
         lastSide = side
         turns.removeAll { now - $0 > 1.4 }
-        if turns.count >= 5, ui.gag == nil, Gag.enabled { turns = []; if let g = Mischief.shaken() { play(g) } }
+        if turns.count >= 5, ui.gag == nil, Gag.enabled { turns = []; play(Mischief.shaken()) }
     }
 
     /// Fa scivolare la finestra fino a un punto, rallentando alla fine.
@@ -2830,11 +2843,14 @@ final class Controller: NSObject {
             }
             ui.poke = Date()
             clicks = clicks.filter { Date().timeIntervalSince($0) < 5 } + [Date()]
-            if clicks.count >= 10, ui.gag == nil, Gag.enabled, Gag.dizzy.isOn { clicks = []; play(.dizzy) }
+            if clicks.count >= 10, ui.gag == nil, Gag.enabled { clicks = []; play(.dizzy) }
         case .grab: grabbed()
         case .gag(let g):   // dal menu di prova: chiudo il pannello, poi la vedi sulla sfera
             holdUntil = nil; ui.expanded = false; waitForExit = true
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in self?.play(g) }
+        case .settings:   // dal clic destro: resta aperta il tempo di arrivarci col mouse
+            holdUntil = Date().addingTimeInterval(3); ui.expanded = true; ui.settings = true
+        case .jokes(let on): if !on, ui.gag != nil { endGag() }
         case .newSession: openClaude("claude://code/new?source=desktop_action")
         }
     }

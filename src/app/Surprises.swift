@@ -23,11 +23,6 @@ enum Gag: String, CaseIterable {
         (UserDefaults.standard.object(forKey: key) as? Bool ?? true)
             && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
     }
-    /// Ognuna si può spegnere da sola.
-    var isOn: Bool {
-        get { UserDefaults.standard.object(forKey: "gag." + rawValue) as? Bool ?? true }
-        nonmutating set { UserDefaults.standard.set(newValue, forKey: "gag." + rawValue) }
-    }
     /// Voce di menu per provarle senza aspettare: defaults write app.claudesessions.overlay surprisesMenu -bool true
     static var menu: Bool { UserDefaults.standard.bool(forKey: "surprisesMenu") }
 }
@@ -177,7 +172,7 @@ struct Mischief {
     /// Se si può, la segna e la restituisce.
     private func take(_ g: Gag, _ now: Date, _ d: UserDefaults) -> Gag? {
         let t = now.timeIntervalSince1970, day = 86400.0
-        guard d.object(forKey: "gag." + g.rawValue) as? Bool ?? true, t - Self.last(g, d) >= Self.rest(g) * day,
+        guard t - Self.last(g, d) >= Self.rest(g) * day,
               g == .sunset || Gag.allCases.allSatisfy({ t - Self.last($0, d) >= Self.gap * day }) else { return nil }
         d.set(t, forKey: "gagAt." + g.rawValue)
         return g
@@ -208,13 +203,13 @@ struct Mischief {
         return nil
     }
     /// Sotto Natale, se la scuoti, è una palla di neve (una volta al giorno). Se no le gira la testa.
-    static func shaken(_ now: Date = Date(), store d: UserDefaults = .standard) -> Gag? {
+    static func shaken(_ now: Date = Date(), store d: UserDefaults = .standard) -> Gag {
         let c = Calendar.current.dateComponents([.month, .day], from: now)
-        if (c.month == 12 && c.day! >= 8) || (c.month == 1 && c.day! <= 6), Gag.snow.isOn,
+        if (c.month == 12 && c.day! >= 8) || (c.month == 1 && c.day! <= 6),
            !Calendar.current.isDate(Date(timeIntervalSince1970: last(.snow, d)), inSameDayAs: now) {
             d.set(now.timeIntervalSince1970, forKey: "gagAt.snow")
             return .snow
         }
-        return Gag.dizzy.isOn ? .dizzy : nil
+        return .dizzy
     }
 }

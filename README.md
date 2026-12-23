@@ -32,7 +32,13 @@ Puoi trascinarla dove vuoi. Mentre la sposti compaiono dei segnaposto agli angol
 
 La **luna** nel pannello accende la modalità notte: la sfera lancia un'onda su tutto lo schermo e diventa una luna. Finché è accesa, ogni sessione che finisce, ti aspetta o va in errore suona, e il Mac non va in stop.
 
-Ogni tanto dalla sfera esce qualcosa di strano, e prende tutto lo schermo. Non blocca i clic, dura poco e torna tutto normale; con "Riduci movimento" attivo sul Mac non succede.
+La **ghiera** accanto alla luna apre le impostazioni, dentro il pannello:
+
+- **Tema**: Opale (la sfera di sempre), Personaggi (uno per ogni stato) o Materia (un oggetto 3D che si rimodella). Cambia subito.
+- **Inside joke**: acceso o spento.
+- **Apri all'avvio del Mac** e **Collegata a Claude Code**.
+
+Ogni tanto dalla sfera esce qualcosa di strano, e prende tutto lo schermo. Non blocca i clic, dura poco e torna tutto normale; con "Riduci movimento" attivo sul Mac non succede. Se non ti va, spegni **Inside joke** nelle impostazioni.
 
 ## Scaricala
 
@@ -67,7 +73,7 @@ Quando clicchi **Collega**, l'app:
 
 Ogni volta che una sessione cambia stato, Claude Code avvisa `cs-hook`, che scrive lo stato in `~/.claude/session-status/`. Tutto resta sul tuo Mac: niente server, niente dati inviati.
 
-Per scollegarla: clic destro sulla sfera → togli la spunta a **Collegata a Claude Code**.
+Per scollegarla: apri la ghiera e spegni **Collegata a Claude Code**.
 
 ## Aggiornare
 
@@ -88,7 +94,7 @@ Per pubblicare una nuova versione basta creare un tag: GitHub Actions compila l'
 git tag v0.3.0 && git push origin v0.3.0
 ```
 
-Quando succedono le sorprese è in `src/app/Surprises.swift`; gli effetti a tutto schermo li disegna la scheda grafica (`Stage.swift` e `Shaders.swift`), la fisica di palline, neve e vetro è in `Physics.swift` e le anteprime in piccolo in `Preview.swift`. Per provarle senza aspettare, questo comando aggiunge **Prova una sorpresa** al menu del clic destro:
+Quando succedono le sorprese è in `src/app/Surprises.swift`; gli effetti a tutto schermo li disegna la scheda grafica (`Stage.swift` e `Shaders.swift`) e la fisica di palline, neve e vetro è in `Physics.swift`. I temi sono in `Worlds.swift` e `Matter.swift`, le impostazioni in `Settings.swift`. Per provarle senza aspettare, questo comando aggiunge **Prova una sorpresa** al menu del clic destro:
 
 ```bash
 defaults write app.claudesessions.overlay surprisesMenu -bool true
