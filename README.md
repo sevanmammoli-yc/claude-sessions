@@ -34,7 +34,8 @@ La **luna** nel pannello accende la modalità notte: la sfera lancia un'onda su 
 
 La **ghiera** accanto alla luna apre le impostazioni, dentro il pannello:
 
-- **Tema**: Opale (la sfera di sempre), Personaggi (uno per ogni stato) o Materia (un oggetto 3D che si rimodella). Cambia subito.
+- **Tema**: Mondi (una sfera con una luce dentro che fa da espressione: gira mentre lavora, vibra come una voce quando ti chiama, sorride quando ha finito, si spezza se va in errore), Personaggi (uno per ogni stato) o Materia (un oggetto 3D che si rimodella). Cambia subito.
+- **Grandezza**: 75, 100, 125, 150 o 175%, qualunque tema tu scelga. Cambia mentre trascini.
 - **Inside joke**: acceso o spento.
 - **Apri all'avvio del Mac** e **Collegata a Claude Code**.
 
@@ -94,7 +95,7 @@ Per pubblicare una nuova versione basta creare un tag: GitHub Actions compila l'
 git tag v0.3.0 && git push origin v0.3.0
 ```
 
-Quando succedono le sorprese è in `src/app/Surprises.swift`; gli effetti a tutto schermo li disegna la scheda grafica (`Stage.swift` e `Shaders.swift`) e la fisica di palline, neve e vetro è in `Physics.swift`. I temi sono in `Worlds.swift` e `Matter.swift`, le impostazioni in `Settings.swift`. Per provarle senza aspettare, questo comando aggiunge **Prova una sorpresa** al menu del clic destro:
+Quando succedono le sorprese è in `src/app/Surprises.swift`; gli effetti a tutto schermo li disegna la scheda grafica (`Stage.swift` e `Shaders.swift`) e la fisica di palline, neve e vetro è in `Physics.swift`. I temi sono in `Worlds.swift`, `Globe.swift` e `Matter.swift` (questi due disegnati dalla scheda grafica con `Easel.swift`), le impostazioni in `Settings.swift`. Le copie lanciate dal terminale restano invisibili, per non sovrapporsi a quella vera: `CS_SHOW=1` le mostra. Per provare le sorprese senza aspettare, questo comando aggiunge **Prova una sorpresa** al menu del clic destro:
 
 ```bash
 defaults write app.claudesessions.overlay surprisesMenu -bool true

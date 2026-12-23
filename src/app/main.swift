@@ -892,13 +892,21 @@ final class UIState: ObservableObject {
 // MARK: - Misure
 
 enum L {
-    static let margin: CGFloat = 28          // spazio nella finestra per ombra e onde
-    static let dot: CGFloat = 45             // il pallino chiuso
-    static let core: CGFloat = 26            // la sfera al centro
+    static let margin: CGFloat = 36          // spazio nella finestra per ombra e onde
+    static let base: CGFloat = 45            // la figura alla grandezza di partenza
+    static let sizeKey = "size", sizes = [0.75, 1, 1.25, 1.5, 1.75]   // punti fissi: ci torni sempre
+    static func sizeStop(_ v: Double) -> Int { sizes.indices.min { abs(sizes[$0] - v) < abs(sizes[$1] - v) }! }
+    /// Quanto la vuoi grande (dalle impostazioni). 1 = di partenza.
+    static var scale: CGFloat = {
+        let v = UserDefaults.standard.double(forKey: sizeKey)
+        return v == 0 ? 1 : CGFloat(sizes[sizeStop(v)])
+    }()
+    static var dot: CGFloat { base * scale }     // lo spazio della figura
+    static var core: CGFloat { dot * 0.82 }      // la figura vera e propria
     static let panelW: CGFloat = 284
     static let pad: CGFloat = 7
-    /// Angoli concentrici: pannello = raggio del pallino + margine; riga = pannello − margine.
-    static var corner: CGFloat { dot / 2 + pad }
+    /// Angoli concentrici: pannello = raggio della figura di partenza + margine; riga = pannello − margine.
+    static var corner: CGFloat { base / 2 + pad }
     static var rowCorner: CGFloat { corner - pad }
     static var headerH: CGFloat { dot + 2 * pad }
     static func rowH(_ s: Session) -> CGFloat { s.detail == nil ? 46 : 56 }
@@ -1106,31 +1114,30 @@ private func hash01(_ a: Double) -> Double {
 
 /// La sfera è un opale: lattiginosa, traslucida, coi colori che si muovono dentro e
 /// lampi di luce di forza diversa. Niente riflessi lucidi da plastica.
+/// È la sfera di prima: oggi disegna solo l'icona dell'app. Quella viva è in Globe.swift.
 struct Sphere: View {
     var state: SState?        // nil: nessuna sessione, la sfera dorme
     var seed: String = ""
     var at: Double? = nil     // solo per le anteprime: istante fisso
     var poke: Date? = nil     // quando l'hai cliccata
     var wake: SState = .working   // il colore con cui si sveglia, se dorme
-    var actor: Actor? = nil       // il corpo che la muove (Worlds.swift); senza, la sfera vive da sola
     var body: some View {
         let soul = Soul(seed)
         TimelineView(.animation) { tl in
             let now = at ?? tl.date.timeIntervalSinceReferenceDate
             let pk = poke.map { tl.date.timeIntervalSince($0) } ?? 99
             Canvas { ctx, size in
-                Sphere.paint(&ctx, size: size, t: now + soul.phase * 3, state: state, soul: soul, poke: pk, wake: wake, actor: actor)
+                Sphere.paint(&ctx, size: size, t: now + soul.phase * 3, state: state, soul: soul, poke: pk, wake: wake)
             }
         }
         .allowsHitTesting(false)
     }
 
     static func paint(_ ctx: inout GraphicsContext, size: CGSize, t: Double, state: SState?, soul: Soul,
-                      poke: Double = 99, wake: SState = .working, actor: Actor? = nil) {
+                      poke: Double = 99, wake: SState = .working) {
         guard let state else {
             // Dorme. Al clic si accende per un attimo in uno dei colori degli stati.
-            var an = Anima(nil, t: t, spin: soul.spin, poke: poke)
-            if let actor { an.follow(actor, t: t, soul: soul, poke: poke) }
+            let an = Anima(nil, t: t, spin: soul.spin, poke: poke)
             core(&ctx, size: size, t: t, o: SState.idleOpal, an: an, sparks: 1, bonus: -0.2, soul: soul, poke: poke)
             if poke >= 0 && poke < 2.5 {
                 let w = poke < 0.08 ? poke / 0.08 : exp(-1.6 * (poke - 0.08))
@@ -1140,15 +1147,12 @@ struct Sphere: View {
                     core(&l, size: size, t: t, o: wake.opal, an: an, sparks: 6, bonus: 0.2, soul: soul, poke: poke)
                 }
             }
-            if let actor { gaze(ctx, size: size, actor: actor, o: SState.idleOpal) }
             return
         }
-        var an = Anima(state, t: t, spin: soul.spin, poke: poke)
-        if let actor { an.follow(actor, t: t, soul: soul, poke: poke) }
+        let an = Anima(state, t: t, spin: soul.spin, poke: poke)
         let n: Int
         switch state { case .working: n = 6; case .error: n = 5; case .waiting: n = 4; case .done: n = 3 }
         core(&ctx, size: size, t: t, o: state.opal, an: an, sparks: n, bonus: state == .working ? 0.2 : 0, soul: soul, poke: poke)
-        if let actor { gaze(ctx, size: size, actor: actor, o: state.opal) }
     }
 
     private static func core(_ ctx: inout GraphicsContext, size: CGSize, t: Double, o: (milk: Color, base: Color, fire: [Color]),
@@ -1264,23 +1268,7 @@ struct Sphere: View {
 
 // MARK: - Effetti del cambio di stato
 
-/// Le curve di un cambio di stato, dato il tempo passato (e) in secondi. Discrete:
-/// un piccolo salto; l'errore in più trema un attimo.
-struct FX {
-    let pop: CGFloat, flash: Double, shake: CGFloat
-    init(e: Double, state: SState?) {
-        guard let s = state, s != .working, e >= 0, e < 1.2 else { pop = 1; flash = 0; shake = 0; return }
-        let strong = s == .error
-        pop = e < 0.5 ? 1 + (strong ? 0.36 : 0.3) * CGFloat(sin(.pi * e / 0.5)) : 1
-        flash = max(0, 1 - e / 0.9)
-        shake = strong && e < 0.6 ? CGFloat(3 * exp(-5 * e) * sin(40 * e)) : 0
-    }
-}
-
-/// Il pallino chiuso: cerchio scuro, sfera al centro e un anello che dice lo stato.
-/// - al lavoro: una scia iridescente gira sul contorno
-/// - ti aspetta / errore: il contorno pulsa nel colore dello stato
-/// - cambio di stato: la sfera fa un piccolo salto e il contorno si accende
+/// La figura del tema scelto, con tutto quello che le può succedere: clic, sorprese, notte.
 struct Dot: View {
     var state: SState?
     var seed: String = ""
@@ -1292,9 +1280,8 @@ struct Dot: View {
     var kick: Date? = nil
     var night = false
     var nightAt: Date? = nil
-    var world: World? = nil        // solo per le anteprime; di base quello scelto
     var hand: Stagehand? = nil     // il corpo, condiviso con l'alone
-    @AppStorage(World.key) private var chosen: World = .opal
+    @AppStorage(World.key) private var world: World = .globe
     @State private var own = Stagehand()
 
     /// Trattiene il fiato, scatta con l'onda; quando il buio le rientra dentro (1,7 s) lo inghiotte e diventa luna.
@@ -1310,22 +1297,17 @@ struct Dot: View {
 
     var body: some View {
         TimelineView(.animation) { tl in
-            let w = world ?? chosen
             let t = at ?? tl.date.timeIntervalSinceReferenceDate
-            let e = change.map { tl.date.timeIntervalSince($0.at) } ?? 99
-            let fx = FX(e: e, state: change?.state)
             let pk = poke.map { tl.date.timeIntervalSince($0) } ?? 99
             let jelly: CGFloat = pk >= 0 && pk < 1.2 ? CGFloat(0.17 * exp(-5 * pk) * sin(24 * pk)) : 0
-            let pokeColor = (state ?? wake).accent
             let ge = gag.map { tl.date.timeIntervalSince($0.at) } ?? 99
             let pose = Pose(gag?.gag, ge, kick: kick.map { tl.date.timeIntervalSince($0) } ?? 99)
             let ne = nightAt.map { tl.date.timeIntervalSince($0) } ?? 99
             let moon = night ? ease(1.68, 2.1, ne) : 1 - ease(0.02, 0.4, ne)
             let gulp = breath(ne)
-            // spenta e cliccata: nei mondi con un corpo si sveglia davvero, per un attimo
-            let mood = state ?? (w.free && pk >= 0 && pk < 2.4 ? wake : nil)
-            let actor = (hand ?? own).actor(w, mood, seed, change: change, t: t)
-            if w.free {
+            // spenta e cliccata: si sveglia davvero, per un attimo
+            let mood = state ?? (pk >= 0 && pk < 2.4 ? wake : nil)
+            let actor = (hand ?? own).actor(world, mood, seed, change: change, t: t)
                 Figure(actor: actor, t: t, size: L.dot)
                     .brightness(-0.12 * moon)
                     .overlay { if gag?.gag == .yawn, ge < 9 { YawnMouth(e: ge) } }
@@ -1335,101 +1317,22 @@ struct Dot: View {
                     .offset(x: pose.x, y: pose.y)
                     .opacity(pose.opacity)
                     .overlay { if moon > 0 { NightMark(k: moon, t: t) } }
-            } else {
-            ZStack {
-                Circle().fill(Color(red: 0.07, green: 0.07, blue: 0.08))
-                if let c = change?.state, fx.flash > 0 {
-                    Circle().fill(c.opal.fire[0].opacity(0.16 * fx.flash))
-                        .frame(width: L.core * 1.25, height: L.core * 1.25)
-                        .blur(radius: 6)
-                }
-                Sphere(state: state, seed: seed, at: at, poke: poke, wake: wake, actor: actor)
-                    .frame(width: L.core, height: L.core)
-                    .scaleEffect(x: 1 + jelly, y: 1 - jelly)
-                    .overlay { if moon > 0 { MoonShade(k: moon, t: t) } }
-                    .overlay { if gag?.gag == .yawn, ge < 9 { YawnMouth(e: ge) } }
-                    .scaleEffect(x: actor.sx.x, y: actor.sy.x, anchor: .bottom)
-                    .rotationEffect(.radians(actor.rot.x))
-                    .offset(x: actor.x.x * L.core / 2, y: actor.y.x * L.core / 2)
-                    .scaleEffect(gulp)
-                    .rotationEffect(.radians(pose.angle))
-                    .scaleEffect(x: pose.sx, y: pose.sy)
-                    .offset(x: pose.x, y: pose.y)
-                    .opacity(pose.opacity)
-                ring(t: t, glow: actor.glow(t))
-                if let c = change?.state, fx.flash > 0 {
-                    Circle().strokeBorder(c.accent.opacity(fx.flash), lineWidth: 2)
-                }
-                if pk >= 0 && pk < 1 {
-                    Circle().strokeBorder(pokeColor.opacity(0.8 * exp(-5 * pk)), lineWidth: 1.6)
-                }
-            }
-            .scaleEffect(x: 1 - jelly * 0.25, y: 1 + jelly * 0.25)
-            }
         }
         .frame(width: L.dot, height: L.dot)
         .allowsHitTesting(false)
     }
-
-    @ViewBuilder private func ring(t: Double, glow: Double) -> some View {
-        switch state {
-        case .working?:
-            let s = SState.spectrum
-            ZStack {
-                Circle().strokeBorder(.white.opacity(0.16), lineWidth: 1.2)
-                Circle()
-                    .inset(by: 1)
-                    .trim(from: 0, to: 0.34)
-                    .stroke(AngularGradient(colors: [s[3].opacity(0), s[1], s[2], .white],
-                                            center: .center, startAngle: .degrees(0), endAngle: .degrees(122)),
-                            style: StrokeStyle(lineWidth: 2.2, lineCap: .round))
-                    .rotationEffect(.degrees(t * 320))
-            }
-        case .waiting?, .error?:
-            // si accende con il gesto, poi resta calmo
-            Circle().strokeBorder(state!.accent.opacity(0.4 + 0.55 * glow), lineWidth: 1.6)
-        case .done?:
-            Circle().strokeBorder(.white.opacity(0.28), lineWidth: 1.2)
-        case nil:
-            Circle().strokeBorder(.white.opacity(0.14), lineWidth: 1.2)   // dorme: contorno appena visibile
-        }
-    }
 }
 
-/// Alone dietro il pallino (fuori dal ritaglio), come nella V2 ma più leggero al lavoro.
-/// Respira e batte a tempo con la sfera; nel cambio di stato fa un lampo.
+/// Il lampo di luce dietro la figura quando una sessione cambia stato (fuori dal ritaglio).
 struct DotAura: View {
-    var state: SState?
-    var seed: String = ""
     var change: Change?
-    var at: Double? = nil
-    var hand: Stagehand? = nil
-    @AppStorage(World.key) private var world: World = .opal
     var body: some View {
         TimelineView(.animation) { tl in
-            let t = at ?? tl.date.timeIntervalSinceReferenceDate
             let e = change.map { tl.date.timeIntervalSince($0.at) } ?? 99
-            let fx = FX(e: e, state: change?.state)
-            let beat = hand?.current?.glow(t) ?? 0.2
-            ZStack {
-                if !world.free { switch state {
-                case .working?:
-                    Circle()
-                        .stroke(AngularGradient(colors: SState.spectrum, center: .center, angle: .degrees(t * 140)), lineWidth: 5)
-                        .blur(radius: 7)
-                        .opacity(0.5)
-                case .waiting?, .error?:
-                    Circle().fill(state!.accent.opacity(0.22 + 0.33 * beat)).blur(radius: 10)
-                case .done?:
-                    Circle().fill(SState.done.accent.opacity(0.16)).blur(radius: 9)
-                default:
-                    EmptyView()
-                } }
-                if let c = change?.state, fx.flash > 0 {
-                    Circle().fill(c.accent.opacity((world.free ? 0.45 : 0.8) * fx.flash))
-                        .blur(radius: 14)
-                        .scaleEffect(1.2 + 0.6 * CGFloat(e))
-                }
+            if let c = change, c.state != .working, e >= 0, e < 0.9 {
+                Circle().fill(c.state.accent.opacity(0.45 * (1 - e / 0.9)))
+                    .blur(radius: 14)
+                    .scaleEffect(1.2 + 0.6 * CGFloat(e))
             }
         }
         .frame(width: L.dot, height: L.dot)
@@ -1756,7 +1659,7 @@ struct OverlayView: View {
     var onOpenRecent: (Recent) -> Void = { _ in }
     var onDragStart: () -> Void
     var onDragEnd: () -> Void
-    @AppStorage(World.key) private var world: World = .opal
+    @AppStorage(L.sizeKey) private var size = 1.0   // cambia le misure in L: serve per ridisegnare
     @State private var hand = Stagehand()
     var onResetPosition: () -> Void
     var onAction: (OverlayAction) -> Void = { _ in }
@@ -1773,7 +1676,7 @@ struct OverlayView: View {
         let corner: CGFloat = ui.expanded ? L.corner : L.dot / 2
         let shape = RoundedRectangle(cornerRadius: corner, style: .continuous)
         let dotInset = ui.expanded ? L.pad : 0
-        let bare = world.free && !ui.expanded          // niente pallino scuro: solo la figura
+        let bare = !ui.expanded          // chiusa: solo la figura, senza niente dietro
         let done = ss.filter { $0.state == .done }.count
 
         ZStack(alignment: align) {
@@ -1785,16 +1688,16 @@ struct OverlayView: View {
                 }
             }
             .frame(width: w, height: h, alignment: align)
-            .clipShape(shape.inset(by: bare ? -14 : 0))   // la figura esce dal suo spazio quando salta
+            .clipShape(shape.inset(by: bare ? -0.33 * L.dot : 0))   // la figura esce dal suo spazio quando salta
             .overlay(shape.strokeBorder(.white.opacity(ui.expanded ? 0.14 : 0), lineWidth: 1))
-            .shadow(color: .black.opacity(0.35), radius: 10, y: 3)
+            .shadow(color: .black.opacity(bare ? 0.46 : 0.35), radius: bare ? 9 * L.scale : 10, y: bare ? 4.5 * L.scale : 3)
             .background(alignment: align) {
-                DotAura(state: ss.first?.state, seed: ss.first?.id ?? "", change: store.change, hand: hand).padding(dotInset)
+                DotAura(change: store.change).padding(dotInset)
             }
             .overlay(alignment: align) {
                 ZStack {
                     // con una figura il gesto lo fa lei: le onde servono solo per le altre sessioni
-                    if !(world.free && store.change?.state == ss.first?.state) { ChangeRings(change: store.change) }
+                    if !(store.change?.state == ss.first?.state) { ChangeRings(change: store.change) }
                     if done > 0 {
                         CountBadge(n: done).offset(x: L.dot * 0.36, y: -L.dot * 0.36)
                     }
@@ -1820,7 +1723,7 @@ struct OverlayView: View {
 
     @ViewBuilder private var content: some View {
         if ui.expanded && ui.settings {
-            SettingsPanel(onJokes: { onAction(.jokes($0)) })
+            SettingsPanel(onJokes: { onAction(.jokes($0)) }, onSize: { onAction(.size($0)) })
                 .padding(.horizontal, L.pad)
                 .padding(ui.top ? .bottom : .top, L.pad)
                 .frame(width: L.panelW)
@@ -1998,7 +1901,7 @@ struct OverlayView: View {
     }
 }
 
-enum OverlayAction { case poke, newSession, grab, settings, jokes(Bool), gag(Gag) }
+enum OverlayAction { case poke, newSession, grab, settings, jokes(Bool), size(Double), gag(Gag) }
 
 private struct OffsetKey: PreferenceKey {
     static var defaultValue: CGFloat = 0
@@ -2506,6 +2409,7 @@ final class Controller: NSObject {
     private var gagTimer: Timer?
     private var home: NSPoint?                       // dove torna dopo aver bussato
     private var flying = false
+    private var recenter = false                     // la grandezza è cambiata mentre stava al centro di un bordo
     private var clicks: [Date] = []
     private var turns: [TimeInterval] = []           // cambi di verso mentre la trascini: la stai scuotendo
     private var lastSide = 0
@@ -2514,10 +2418,12 @@ final class Controller: NSObject {
     func start() {
         ui.onExpand = { [weak self] open in
             self?.store.setOpen(open)
-            if open { self?.stopKnock() }
+            if open { self?.stopKnock() } else { self?.keepCentered() }
         }
         stage.warmUp()
-        if World.current == .matter { DispatchQueue.main.async { Matter.shared.warmUp() } }
+        DispatchQueue.main.async {
+            switch World.current { case .globe: Globe.warmUp(); case .matter: Matter.shared.warmUp(); case .pals: break }
+        }
         ui.onNight = { [weak self] on in self?.nightFell(on) }
         store.onFresh = { [weak self] states in self?.sawChanges(states) }
         let size = L.windowSize(maxH: ui.maxH)
@@ -2530,6 +2436,8 @@ final class Controller: NSObject {
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
         panel.hidesOnDeactivate = false
         panel.ignoresMouseEvents = true
+        // Le prove lanciate dal terminale restano invisibili: prima si vedevano come una seconda figura dietro quella vera.
+        if Bundle.main.bundleURL.pathExtension != "app", ProcessInfo.processInfo.environment["CS_SHOW"] == nil { panel.alphaValue = 0 }
 
         let view = OverlayView(store: store, ui: ui,
                                onOpen: { [weak self] s in self?.open(s) },
@@ -2736,7 +2644,7 @@ final class Controller: NSObject {
             }
         } else {
             waitForExit = false
-            if ui.expanded {
+            if ui.expanded && NSEvent.pressedMouseButtons == 0 {   // se stai trascinando la grandezza non si chiude
                 if leaveAt == nil { leaveAt = now }
                 if now.timeIntervalSince(leaveAt!) > 0.25 { ui.expanded = false; leaveAt = nil }
             }
@@ -2851,6 +2759,12 @@ final class Controller: NSObject {
         case .settings:   // dal clic destro: resta aperta il tempo di arrivarci col mouse
             holdUntil = Date().addingTimeInterval(3); ui.expanded = true; ui.settings = true
         case .jokes(let on): if !on, ui.gag != nil { endGag() }
+        case .size(let k):
+            // al centro di un bordo resta al centro: la sposto quando il pannello si chiude
+            if let vf = NSScreen.screens.first(where: { $0.frame.contains(center) })?.visibleFrame, abs(center.x - vf.midX) < 2 { recenter = true }
+            L.scale = CGFloat(k)
+            UserDefaults.standard.set(k, forKey: L.sizeKey)
+            if let c = UserDefaults.standard.array(forKey: "corner") as? [Double], c.count == 2 { place(corner: NSPoint(x: c[0], y: c[1])) }
         case .newSession: openClaude("claude://code/new?source=desktop_action")
         }
     }
@@ -2981,6 +2895,15 @@ final class Controller: NSObject {
         d.set([c.x, c.y], forKey: "corner")
         d.set(ui.leading, forKey: "leading")
         d.set(ui.top, forKey: "top")
+    }
+
+    private func keepCentered() {
+        guard recenter else { return }
+        recenter = false
+        guard let vf = NSScreen.screens.first(where: { $0.frame.contains(center) })?.visibleFrame,
+              let c = UserDefaults.standard.array(forKey: "corner") as? [Double], c.count == 2 else { return }
+        let p = NSPoint(x: vf.midX + (ui.leading ? -L.dot / 2 : L.dot / 2), y: c[1])
+        place(corner: p); save(corner: p)
     }
 
     private func restorePosition() {
@@ -3117,6 +3040,23 @@ let snapshotMode = ProcessInfo.processInfo.environment["CS_SNAPSHOT"] != nil
             AnyView(cell(n, h, L.maxPanelH(screen: h, space: h - 10)))
         }, "scenarios")
     }
+    // Impostazioni e figura chiusa alle tre grandezze.
+    for k in [0.75, 1, 1.75] as [CGFloat] {
+        L.scale = k
+        let st = Store(); st.recents = []
+        st.sessions = [Session(id: "demo", state: .waiting, title: "Demo", project: nil, since: Date(), detail: nil,
+                               entry: "claude-desktop", term: nil, host: nil, file: URL(fileURLWithPath: "/dev/null"))]
+        let sheet = HStack(alignment: .top, spacing: 0) {
+            ForEach([false, true], id: \.self) { open in
+                let ui: UIState = { let u = UIState(); u.expanded = open; u.settings = open; return u }()
+                OverlayView(store: st, ui: ui, onOpen: { _ in }, onDragStart: {}, onDragEnd: {}, onResetPosition: {})
+                    .frame(width: open ? L.windowSize(maxH: 0).width : 160, height: 420)
+            }
+        }.background(Color(white: 0.6))
+        UserDefaults.standard.setVolatileDomain([L.sizeKey: Double(k)], forName: UserDefaults.argumentDomain)
+        write(sheet, "settings-\(Int(k * 100))")
+    }
+    L.scale = 1
     // Pallino per stato, con alone e numero di finite.
     let label = { (s: String) in Text(s).font(.system(size: 10)).foregroundStyle(.white.opacity(0.6)) }
     let strip = HStack(spacing: 34) {
@@ -3239,6 +3179,11 @@ if let dir = ProcessInfo.processInfo.environment["CS_WORLDS"] {
     exit(0)
 }
 
+if let dir = ProcessInfo.processInfo.environment["CS_FILM"] {
+    MainActor.assumeIsolated { renderFilm(to: dir) }
+    exit(0)
+}
+
 if let dir = ProcessInfo.processInfo.environment["CS_SNAPSHOT"] {
     MainActor.assumeIsolated { renderSnapshots(to: dir) }
     exit(0)
@@ -3254,7 +3199,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 }
 
+/// Una sola alla volta: se un'altra copia è già aperta, resta l'ultima arrivata.
+func closeTwins() {
+    guard let id = Bundle.main.bundleIdentifier else { return }
+    let twins = NSRunningApplication.runningApplications(withBundleIdentifier: id).filter { $0.processIdentifier != ProcessInfo.processInfo.processIdentifier }
+    twins.forEach { $0.terminate() }
+    DispatchQueue.main.asyncAfter(deadline: .now() + 2) { twins.filter { !$0.isTerminated }.forEach { $0.forceTerminate() } }
+}
+
 let app = NSApplication.shared
+closeTwins()
 app.setActivationPolicy(.accessory)
 let controller = Controller()
 let delegate = AppDelegate(controller)

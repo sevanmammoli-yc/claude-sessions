@@ -58,7 +58,7 @@ struct Pose {
             let jolt = u > 0 ? exp(-4 * u) * cos(u * 19) * 0.3 : 0
             sx = CGFloat(1 - 0.08 * air + 0.24 * limp - doze - jolt * 0.6)
             sy = CGFloat(1 + 0.3 * air - 0.4 * limp + doze + jolt)
-            y = L.core / 2 * CGFloat(0.4 * limp) - (u > 0 ? CGFloat(5 * exp(-5 * u) * abs(sin(u * 8))) : 0)
+            y = L.core / 2 * CGFloat(0.3 * limp) - (u > 0 ? CGFloat(5 * exp(-5 * u) * abs(sin(u * 8))) : 0)
             angle = -0.16 * air + 0.1 * limp
         case .dizzy:
             let k = 1 - ease(0.4, 3.6, e)
@@ -95,34 +95,9 @@ struct YawnMouth: View {
         ZStack {
             Circle().fill(L.panelBG.opacity(0.45 * ease(3.0, 4.0, e) * (1 - ease(7.2, 7.3, e))))
             Ellipse().fill(Color(red: 0.10, green: 0.05, blue: 0.16).opacity(0.85))
-                .frame(width: 4 + 4 * open, height: 9 * open).offset(y: 1.5).opacity(open > 0.02 ? 1 : 0)
+                .frame(width: (6 + 5 * open) * L.scale, height: 12 * open * L.scale).offset(y: 3 * L.scale).opacity(open > 0.02 ? 1 : 0)
         }
         .frame(width: L.core, height: L.core)
-    }
-}
-
-/// Di notte la sfera diventa una luna: un'ombra le scivola davanti e lascia uno spicchio, con due stelle accanto.
-struct MoonShade: View {
-    let k: Double          // 0 giorno, 1 notte
-    let t: Double
-    var body: some View {
-        Canvas { ctx, size in
-            guard k > 0.001 else { return }
-            let c = CGPoint(x: size.width / 2, y: size.height / 2), r = L.core / 2
-            var g = ctx
-            g.clip(to: Path(ellipseIn: CGRect(x: c.x - r - 0.5, y: c.y - r - 0.5, width: 2 * r + 1, height: 2 * r + 1)))
-            let x = c.x + r * 0.62 + r * 2.2 * (1 - CGFloat(k)), y = c.y - r * 0.34 - r * 1.2 * (1 - CGFloat(k)), q = r * 0.98
-            g.addFilter(.blur(radius: 0.7))
-            g.fill(Path(ellipseIn: CGRect(x: x - q, y: y - q, width: 2 * q, height: 2 * q)),
-                   with: .color(Color(red: 0.05, green: 0.05, blue: 0.13).opacity(0.86)))
-            for (i, s) in [(CGFloat(6), CGFloat(-6), CGFloat(1.1)), (10.5, 0.5, 0.7), (2.5, -1, 0.6)].enumerated() {
-                let tw = 0.55 + 0.45 * sin(t * (1.1 + 0.5 * Double(i)) + Double(i) * 2)
-                ctx.fill(Path(ellipseIn: CGRect(x: c.x + s.0 - s.2, y: c.y + s.1 - s.2, width: 2 * s.2, height: 2 * s.2)),
-                         with: .color(.white.opacity(ease(0.8, 1, k) * tw)))
-            }
-        }
-        .frame(width: L.dot, height: L.dot)
-        .allowsHitTesting(false)
     }
 }
 

@@ -1,6 +1,6 @@
-// I mondi della sfera: stessa app, tre modi di vederla.
-// Actor è il corpo, uguale per tutti: molle, sguardo e gesti di ogni stato. Ogni mondo lo disegna a modo suo:
-// - opale: la sfera di sempre, con la luce interna che fa da sguardo
+// I temi della sfera: stessa app, tre modi di vederla.
+// Actor è il corpo, uguale per tutti: molle, sguardo e gesti di ogni stato. Ogni tema lo disegna a modo suo:
+// - mondi: una sfera con un tempo diverso per stato (Globe.swift)
 // - personaggi: un tipo diverso per stato
 // - materia: una massa 3D dipinta che si rimodella (Matter.swift)
 // Prototipo da cui viene tutto: design/mondi.html
@@ -8,24 +8,22 @@ import AppKit
 import SwiftUI
 
 enum World: String, CaseIterable, Identifiable {
-    case opal, pals, matter
+    case globe = "opal", pals, matter   // "opal": il nome di prima, così chi l'aveva scelto lo ritrova
     static let key = "world"
     static var current: World {
-        get { World(rawValue: UserDefaults.standard.string(forKey: key) ?? "") ?? .opal }
+        get { World(rawValue: UserDefaults.standard.string(forKey: key) ?? "") ?? .globe }
         set { UserDefaults.standard.set(newValue.rawValue, forKey: key) }
     }
     var id: String { rawValue }
-    var name: String { switch self { case .opal: "Opale"; case .pals: "Personaggi"; case .matter: "Materia" } }
-    /// Senza pallino scuro intorno: si vede solo la figura.
-    var free: Bool { self != .opal }
-    /// Ogni mondo ha la sua voce (scripts/sounds.py).
-    var voice: String { switch self { case .opal: "night"; case .pals: "pals"; case .matter: "matter" } }
+    var name: String { switch self { case .globe: "Mondi"; case .pals: "Personaggi"; case .matter: "Materia" } }
+    /// Ogni tema ha la sua voce (scripts/sounds.py).
+    var voice: String { switch self { case .globe: "night"; case .pals: "pals"; case .matter: "matter" } }
 }
 
 /// Il gesto grande si vede quando lo stato cambia. Poi calma, e un richiamo ogni tanto (secondi).
 /// "Finita" festeggia una volta sola.
 enum Rhythm {
-    static let waiting = 20.0, error = 30.0, idle = 40.0, twirl = 20.0, knead = 4.5
+    static let waiting = 20.0, error = 30.0, idle = 40.0, twirl = 20.0, knead = 6.0, think = 10.0
 }
 
 /// Dove sta la sfera e dove sta il mouse: quando ti avvicini, ti segue con lo sguardo.
@@ -83,20 +81,21 @@ final class Actor {
     let world: World
     let seed: Double
     private(set) var state: SState?
-    private(set) var began = -999.0          // quando è cominciato lo stato: da lì parte il gesto
+    var began = -999.0          // quando è cominciato lo stato: da lì parte il gesto
     private var last: Double?
     private var seen: Date?                  // l'ultimo cambio di stato già mostrato
     static var reduced: Bool { NSWorkspace.shared.accessibilityDisplayShouldReduceMotion }
 
     var x = Spring(), y = Spring(), rot = Spring(), sx = Spring(1), sy = Spring(1), yaw = Spring(), pitch = Spring()
     var sat = Spring(), brk = Spring(), clap = Spring(), tw = Spring()
-    var turn = 0.0, blink = 1.0
+    var turn = 0.0, blink = 1.0, popAt: Double?
     // personaggi
     var weight: [Spring], eyes: [[Double]] = [Eye.open, Eye.open], spin = 0.0, bits: [Bit] = []
-    private var rate = 0.0, popAt: Double?
-    // opale
-    var field = 0.0, burst = 0.0
-    private var fieldV = 0.0
+    private var rate = 0.0
+    // mondi
+    var field = 0.0, burst = 0.0, jolt = 0.0, beat = 0.0, gust = 0.3, whirl = 1.0, voice = 0.0, pitchOfVoice = 8.0, swirl = Spring(1.5), glow = Glow(), stiff = 130.0
+    /// Nelle impostazioni festeggia con un saltello solo: niente giro, niente coriandoli.
+    var calm = false
     // materia
     var from: Int, to: Int, morph = 1.0, paint: [RGB], flow: Double
     private var knead: Int, lap = -1, kneaded = true, morphDur = 0.5
@@ -110,7 +109,7 @@ final class Actor {
         self.seed = Soul(seed).phase / 6.283
         weight = (0..<5).map { Spring($0 == Actor.index(state) ? 1 : 0) }
         knead = Int(self.seed * 3.99)
-        let obj = Matter.object(state, knead)
+        let obj = world == .globe ? Actor.index(state) : Matter.object(state, knead)
         from = obj; to = obj
         paint = Matter.paint[Actor.index(state)]
         flow = self.seed * 30
@@ -131,14 +130,19 @@ final class Actor {
         state = s; began = t; popAt = nil
         for i in bits.indices { bits[i].life = min(bits[i].life, 0.25) }
         if !Actor.reduced {
-            sy.d = same ? -3 : -7; sx.d = same ? 2 : 5; y.d = s == nil ? 1 : -3.2; rot.d = Double.random(in: -2...2)
+            // i mondi hanno già la rincorsa nel gesto
+            if world != .globe { sy.d = same ? -3 : -7; sx.d = same ? 2 : 5; y.d = s == nil ? 1 : -3.2; rot.d = Double.random(in: -2...2) }
             if world == .matter { tw.d = Bool.random() ? 9 : -9 }
             if s == .done { popAt = t + 0.32 }
+        }
+        if world == .globe, Actor.index(s) != to {
+            if morph >= 0.5 { from = to }
+            to = Actor.index(s); morph = 0
         }
         if world == .matter {
             yaw.x = (yaw.x + .pi).truncatingRemainder(dividingBy: tau); if yaw.x < 0 { yaw.x += tau }; yaw.x -= .pi
             lap = -1; kneaded = true
-            reshape(Matter.object(s, knead), 0.46)
+            reshape(Matter.object(s, knead), 0.5)
         }
     }
 
@@ -157,22 +161,30 @@ final class Actor {
         let n = max(1, Int((dt / 0.009).rounded(.up)))
         for i in 1...n {
             let h = dt / Double(n)
-            world == .matter ? stepMatter(t - dt + h * Double(i), h, look) : stepPal(t - dt + h * Double(i), h, look)
+            let now = t - dt + h * Double(i)
+            switch world { case .globe: stepGlobe(now, h, look); case .pals: stepPal(now, h, look); case .matter: stepMatter(now, h, look) }
         }
     }
 
-    private func body(_ T: Target, _ k: Double, _ damp: Double, _ dt: Double) {
-        let c = 2 * k.squareRoot() * damp
+    func body(_ T: Target, _ k: Double, _ damp: Double, _ dt: Double) {
+        stiff = k < stiff ? k : stiff + (k - stiff) * (1 - exp(-dt * 25))   // più pronta un po' alla volta, più morbida subito
+        let k = stiff, c = 2 * k.squareRoot() * damp
         let T = Actor.reduced ? Target(yaw: T.yaw, pitch: T.pitch, sat: T.sat, brk: T.brk) : T
         x.go(T.x, k, c, dt); y.go(T.y, k, c, dt); rot.go(T.rot, k, c, dt); sx.go(T.sx, k, c, dt); sy.go(T.sy, k, c, dt)
-        sy.hold(0.66, 1.18); sx.hold(0.8, 1.28); y.x = max(y.x, -0.42)
+        // ai limiti trova un cuscino, non un muro: fermarla di colpo si vedrebbe come uno scatto
+        func cushion(_ s: inout Spring, _ a: Double, _ b: Double) {
+            let over = s.x < a ? a - s.x : s.x > b ? b - s.x : 0
+            s.d += (over * 1400 - s.d * abs(over) * 220) * dt
+        }
+        if world == .globe { cushion(&sy, 0.82, 1.1); cushion(&sx, 0.93, 1.12) } else { cushion(&sy, 0.68, 1.16); cushion(&sx, 0.82, 1.26) }
+        cushion(&y, -0.42, 1)
         if Actor.reduced { turn = 0 }
     }
 
-    // MARK: Personaggi e opale
+    // MARK: Personaggi
 
     private func stepPal(_ t: Double, _ dt: Double, _ look: CGVector?) {
-        let u = t - began, calm = world == .opal
+        let u = t - began
         var T = Target(), L = Eye.open, R = Eye.open, k = 130.0, speed = 0.0
         turn = 0
         let bt = t + seed * 9, b = hump(bt, 3.4)
@@ -180,14 +192,12 @@ final class Actor {
         switch state {
         case .working?:
             // legge a scatti, i petali girano come un ingranaggio, ogni tanto una piroetta
-            let c = hump(u, Rhythm.twirl), whirl = c > Rhythm.twirl - 1.3 && !calm
+            let c = hump(u, Rhythm.twirl), whirl = c > Rhythm.twirl - 1.3
             speed = 0.8 + 0.9 * pow(sin(t * 1.1), 2); T.sat = 1
             L = Eye.read; R = Eye.read
-            if calm { T.yaw = 0.5 * sin(t * 0.55); T.pitch = 0.12 + 0.12 * sin(t * 0.37) }
-            else if whirl { turn = ease(Rhythm.twirl - 1.3, Rhythm.twirl - 0.1, c) * tau; L = Eye.open; R = Eye.open; speed = 5 }
+            if whirl { turn = ease(Rhythm.twirl - 1.3, Rhythm.twirl - 0.1, c) * tau; L = Eye.open; R = Eye.open; speed = 5 }
             else { T.yaw = -0.5 + floor(hump(c, 2.2) / 2.2 * 5) * 0.26; T.pitch = 0.2 + 0.05 * hump(floor(c / 2.2), 3) }
-            let m = calm ? 0.35 : 0.8
-            T.y = 0.03 * m * sin(t * 4.4); T.rot = 0.05 * m * sin(t * 2.2); T.sy = 1 + 0.022 * m * sin(t * 4.4 + 1); T.sx = 2 - T.sy
+            T.y = 0.024 * sin(t * 4.4); T.rot = 0.04 * sin(t * 2.2); T.sy = 1 + 0.0176 * sin(t * 4.4 + 1); T.sx = 2 - T.sy
         case .waiting?:
             // ti guarda, inclina la testa, saltella, controlla in giro; poi aspetta buona
             let c = hump(u, Rhythm.waiting), side = Int(u / Rhythm.waiting) % 2 == 0 ? 1.0 : -1.0
@@ -204,7 +214,7 @@ final class Actor {
             // salto con giro completo e coriandoli, una volta sola; poi soddisfatta
             L = Eye.happy; R = Eye.happy
             if u < 1.05 {
-                T.y = -0.42 * bump(u, 0.1, 0.85); turn = ease(0.1, 0.95, u) * tau
+                T.y = (calm ? -0.2 : -0.42) * bump(u, 0.1, 0.85); turn = calm ? 0 : ease(0.1, 0.95, u) * tau
                 T.sy = u < 0.12 ? 0.76 : u < 0.7 ? 1.1 : 0.86; T.sx = 2 - T.sy; k = 300
                 if u < 0.8 { L = Eye.open; R = Eye.open }
             }
@@ -237,16 +247,11 @@ final class Actor {
         let g = 1 - exp(-dt * 22)
         for j in 0..<8 { eyes[0][j] = mix(eyes[0][j], L[j], g); eyes[1][j] = mix(eyes[1][j], R[j], g) }
         rate = mix(rate, speed, 1 - exp(-dt * 4)); spin += rate * dt; blink = max(0.08, lid)
-        // opale: il colore gira, e quando finisce esplode un attimo
-        let v = switch state { case .working?: 0.9 + rate * 0.35; case .waiting?: 0.25; case .done?: 0.25 + 5 * burst; case .error?: 0.4; case nil: 0.07 }
-        fieldV = mix(fieldV, v, 1 - exp(-dt * 5)); field += fieldV * dt; burst = max(0, burst - dt * 1.1)
         if let p = popAt, t > p {
             popAt = nil
-            if world == .opal { burst = 1 } else {
-                for i in 0..<11 {
-                    let a = -Double.pi / 2 + Double(i - 5) * 0.36 + .random(in: 0...0.2), s = Double.random(in: 2.1...3.2)
-                    bits.append(Bit(vx: cos(a) * s, vy: sin(a) * s, r: .random(in: 0...6), vr: .random(in: -4.5...4.5), z: .random(in: 0.07...0.13), c: i % 3))
-                }
+            for i in 0..<(calm ? 0 : 11) {
+                let a = -Double.pi / 2 + Double(i - 5) * 0.36 + .random(in: 0...0.2), s = Double.random(in: 2.1...3.2)
+                bits.append(Bit(vx: cos(a) * s, vy: sin(a) * s, r: .random(in: 0...6), vr: .random(in: -4.5...4.5), z: .random(in: 0.07...0.13), c: i % 3))
             }
         }
         for i in bits.indices {
@@ -265,13 +270,13 @@ final class Actor {
         switch state {
         case .working?:
             // si impasta: si raccoglie, salta, ed è già un'altra cosa
-            let v = hump(u, 1e6) + Rhythm.knead - 1.2, c = hump(v, Rhythm.knead), i = Int(v / Rhythm.knead)
+            let v = hump(u, 1e6) + Rhythm.knead - 2, c = hump(v, Rhythm.knead), i = Int(v / Rhythm.knead)
             if i != lap { lap = i; kneaded = i == 0 }
-            T.yaw = 0.5 + hump(u, 1e6) * 0.6; T.pitch = (to == 1 ? 0.85 : 0.42) + 0.1 * sin(t * 1.3); T.rot = 0.1 * sin(t * 1.1); yk = 40
-            if i > 0 && c < 0.22 { T.sy = 0.74; T.sx = 1.17; k = 300 }
-            else if i > 0 && c < 0.55 {
-                T.sy = 1.09; T.sx = 0.94; T.y = -0.1; k = 300
-                if !kneaded { kneaded = true; knead += 1; reshape(Matter.object(state, knead), 0.42); tw.d = knead % 2 == 0 ? -11 : 11 }
+            T.yaw = 0.5 + hump(u, 1e6) * 0.5; T.pitch = (to == 1 ? 0.85 : 0.42) + 0.1 * sin(t * 1.3); T.rot = 0.1 * sin(t * 1.1); yk = 40
+            if i > 0 && c < 0.24 { T.sy = 0.78; T.sx = 1.14; k = 260 }
+            else if i > 0 && c < 0.62 {
+                T.sy = 1.07; T.sx = 0.95; T.y = -0.1; k = 260
+                if !kneaded { kneaded = true; knead += 1; reshape(Matter.object(state, knead), 0.65); tw.d = knead % 2 == 0 ? -9 : 9 }
             }
         case .waiting?:
             // suona, poi si ferma e ti guarda
@@ -282,7 +287,7 @@ final class Actor {
             // salto con giro, atterra pesante, poi si pavoneggia piano
             T.yaw = 0.38; T.pitch = 0.16
             if u < 1 {
-                T.y = -0.34 * bump(u, 0.1, 0.8); turn = ease(0.08, 0.86, u) * tau
+                T.y = (calm ? -0.16 : -0.34) * bump(u, 0.1, 0.8); turn = calm ? 0 : ease(0.08, 0.86, u) * tau
                 T.sy = u < 0.1 ? 0.78 : u < 0.62 ? 1.1 : 0.82; T.sx = 2 - T.sy; k = 300
             } else { T.yaw = 0.38 + 0.4 * sin((u - 1) * 0.7) * ease(1, 2, u); T.rot = 0.1 * sin((u - 1) * 6) * exp(-(u - 1) * 1.3) }
         case .error?:
@@ -308,16 +313,7 @@ final class Actor {
         morph = min(1, morph + dt / morphDur)
         let g = 1 - exp(-dt * 7), goal = Matter.paint[Actor.index(state)]
         for i in 0..<4 { paint[i] = paint[i].mixed(goal[i], g) }
-        flow += dt * (state == .working ? 1.6 : state == nil ? 0.1 : 0.4) + (morph < 1 ? dt * 5 : 0)
-    }
-
-    /// Quanto è acceso il contorno del pallino opale: segue il gesto, non pulsa da solo.
-    func glow(_ t: Double) -> Double {
-        switch state {
-        case .waiting?: return min(1, 0.35 + max(0, -y.x) * 2.4)
-        case .error?: return exp(-hump(t - began, Rhythm.error) * 2)
-        default: return 0.2
-        }
+        flow += dt * (state == .working ? 1.3 : state == nil ? 0.1 : 0.4) + (morph < 1 ? dt * 3.5 : 0)
     }
 }
 
@@ -420,77 +416,51 @@ enum Pals {
     }
 }
 
-// MARK: - Lo sguardo dell'opale
-
-extension Anima {
-    /// Con un corpo la sfera non respira e non batte in continuo: il movimento lo decide il gesto.
-    mutating func follow(_ a: Actor, t: Double, soul: Soul, poke: Double) {
-        let hit = poke >= 0 && poke < 3 ? exp(-3 * poke) : 0
-        rot = a.field * soul.spin + a.turn + (hit > 0 ? 16 * poke * exp(-4 * poke) * soul.spin : 0)
-        scale = 1; sweep = -9; drift = 0.3; tempo = tempo * 0.7
-        beat = max(hit, a.burst, a.state == .waiting ? 0.35 + 0.2 * sin(t * 1.9) : a.state == .error ? a.glow(t) : 0)
-        spread = 1 + 0.3 * CGFloat(max(hit, a.burst))
-    }
-}
-
-extension Sphere {
-    /// Una luce diffusa dentro il latte che si sposta, si stringe e si chiude come uno sguardo. Mai un riflesso lucido.
-    static func gaze(_ ctx: GraphicsContext, size: CGSize, actor a: Actor, o: (milk: Color, base: Color, fire: [Color])) {
-        let r = Double(min(size.width, size.height)) / 2, yw = a.yaw.x + a.turn, cz = cos(yw)
-        guard cz > 0.05 else { return }
-        let E = a.eyes[1], flat = clamp((abs(E[0]) - 0.02) * 12)
-        let open = mix(clamp(hypot(E[4] - E[0], E[5] - E[1]) / 0.3, 0.3, 1.3) * a.blink, 0.34, flat)
-        let dim = a.state == nil ? mix(0.75, 0.16, flat) : 0.9
-        let c = CGPoint(x: size.width / 2, y: size.height / 2)
-        let p = CGPoint(x: c.x + sin(yw) * 0.8 * r, y: c.y + sin(a.pitch.x) * 0.85 * r)
-        let disc = Path(ellipseIn: CGRect(x: c.x - r, y: c.y - r, width: 2 * r, height: 2 * r))
-        var g = ctx
-        g.clip(to: disc)
-        // dal lato opposto si fa più profonda: la direzione si legge anche piccola
-        g.fill(disc, with: .radialGradient(Gradient(colors: [o.base.opacity(0), o.base.opacity(0.6)]), center: p, startRadius: r * 0.35, endRadius: r * 1.75))
-        g.blendMode = .screen
-        for (w, h, col, al) in [(1.15, 0.55 + 0.6 * open, o.fire[0], 0.42), (0.8, 0.24 + 0.56 * open, o.milk, 0.5), (0.46, 0.1 + 0.4 * open, Color.white, 0.2)] {
-            var e = g
-            e.translateBy(x: p.x, y: p.y); e.scaleBy(x: w * max(0.15, cz), y: h)
-            let k = al * dim
-            e.fill(Path(ellipseIn: CGRect(x: -r, y: -r, width: 2 * r, height: 2 * r)),
-                   with: .radialGradient(Gradient(stops: [.init(color: col.opacity(k), location: 0), .init(color: col.opacity(k * 0.72), location: 0.35),
-                                                          .init(color: col.opacity(0), location: 1)]), center: .zero, startRadius: 0, endRadius: r))
-        }
-    }
-}
-
 // MARK: - Viste
 
-/// La figura dei mondi senza pallino. Esce un po' dal suo spazio: serve per saltare.
+/// La figura del tema, senza niente intorno. Esce un po' dal suo spazio: serve per saltare.
 struct Figure: View {
     let actor: Actor
     let t: Double
     var size: CGFloat = 45
     var body: some View {
-        let s = size * (actor.world == .matter ? 1.6 : 1.5)
+        let s = size * (actor.world == .globe ? Globe.frame : actor.world == .matter ? 1.6 : 1.5)
         Canvas { ctx, box in Figure.paint(ctx, box, actor, t) }
             .frame(width: s, height: s)
             .frame(width: size, height: size)
             .allowsHitTesting(false)
     }
     static func paint(_ ctx: GraphicsContext, _ box: CGSize, _ actor: Actor, _ t: Double) {
-        if actor.world == .matter {
-            if let img = Matter.shared.image(actor, side: box.width) { ctx.draw(Image(decorative: img, scale: 1), in: CGRect(origin: .zero, size: box)) }
-        } else { Pals.paint(ctx, box, actor, t) }
+        let img: CGImage?
+        switch actor.world {
+        case .pals: Pals.paint(ctx, box, actor, t); return
+        case .globe: img = Globe.image(actor, side: box.width)
+        case .matter: img = Matter.shared.image(actor, side: box.width)
+        }
+        if let img { ctx.draw(Image(decorative: img, scale: 1), in: CGRect(origin: .zero, size: box)) }
     }
 }
 
 /// Tiene in vita il corpo tra un fotogramma e l'altro, e lo cambia se cambi mondo.
 final class Stagehand {
     private(set) var current: Actor?
-    func actor(_ w: World, _ s: SState?, _ seed: String, change: Change? = nil, t: Double, look: Bool = true) -> Actor {
+    private var clock = 0.0, real: Double?, rate = 0.0
+
+    /// Un orologio che può andare più piano, o fermarsi, senza scatti.
+    func time(_ t: Double, pace: Double) -> Double {
+        let dt = min(0.05, max(0, t - (real ?? t)))
+        if real == nil { clock = t; rate = pace }
+        real = t; rate += (pace - rate) * (1 - exp(-dt * 6)); clock += dt * rate
+        return clock
+    }
+    func actor(_ w: World, _ s: SState?, _ seed: String, change: Change? = nil, t: Double, look: Bool = true, calm: Bool = false) -> Actor {
         let a: Actor
         if let c = current, c.world == w { a = c } else {
             a = Actor(w, state: s, seed: seed)
             if current != nil { a.enter(s, t) }   // hai cambiato mondo: entra in scena con il suo gesto
             current = a
         }
+        a.calm = calm
         a.sync(s, change: change, t: t)
         a.advance(to: t, look: look ? Gaze.look : nil)
         return a
@@ -502,11 +472,10 @@ struct Mini: View {
     let state: SState?
     let seed: String
     let size: CGFloat
-    @AppStorage(World.key) private var world: World = .opal
+    @AppStorage(World.key) private var world: World = .globe
     @State private var hand = Stagehand()
     var body: some View {
-        if world == .opal { Sphere(state: state, seed: seed).frame(width: size, height: size) }
-        else if state == nil { figure(Date()) }   // dorme, ed è minuscola: ferma
+        if state == nil { figure(Date()) }   // dorme, ed è minuscola: ferma
         else { TimelineView(.animation(minimumInterval: 1.0 / 30)) { figure($0.date) } }
     }
     private func figure(_ d: Date) -> some View {
@@ -552,18 +521,11 @@ struct NightMark: View {
                 guard t - t0 >= times[i] else { continue }
                 i += 1
                 let size: CGFloat = 45
-                if w == .opal {
-                    let sx = a.sx.x, sy = a.sy.x, rot = a.rot.x, x = a.x.x, y = a.y.x
-                    let v = Canvas { c, z in Sphere.paint(&c, size: z, t: t, state: s, soul: Soul("demo"), actor: a) }.frame(width: 26, height: 26)
-                    let r = ImageRenderer(content: v); r.scale = 6
-                    if let img = r.cgImage {
-                        row.append(AnyView(ZStack { Circle().fill(Color(white: 0.07)); Image(decorative: img, scale: 6)
-                            .scaleEffect(x: sx, y: sy, anchor: .bottom).rotationEffect(.radians(rot)).offset(x: x * 13, y: y * 13) }.frame(width: size, height: size).padding(12)))
-                    }
-                } else {
-                    let r = ImageRenderer(content: Figure(actor: a, t: t, size: size).padding(14)); r.scale = 6
-                    if let img = r.cgImage { row.append(AnyView(Image(decorative: img, scale: 6))) }
-                    if w == .matter { let b = CACurrentMediaTime(); _ = Matter.shared.image(a, side: 72); cost += CACurrentMediaTime() - b; n += 1 }
+                let r = ImageRenderer(content: Figure(actor: a, t: t, size: size).padding(18)); r.scale = 6
+                if let img = r.cgImage { row.append(AnyView(Image(decorative: img, scale: 6))) }
+                if w != .pals {
+                    let b = CACurrentMediaTime(); _ = w == .globe ? Globe.image(a, side: 76) : Matter.shared.image(a, side: 72)
+                    cost += CACurrentMediaTime() - b; n += 1
                 }
             }
             rows.append(row)
@@ -574,6 +536,27 @@ struct NightMark: View {
         if let cg = r.cgImage, let png = NSBitmapImageRep(cgImage: cg).representation(using: .png, properties: [:]) {
             try? png.write(to: URL(fileURLWithPath: dir + "/" + w.rawValue + ".png"))
         }
-        if n > 0 { print("materia: \(String(format: "%.2f", cost / Double(n) * 1000)) ms per fotogramma") }
+        if n > 0 { print("\(w.name): \(String(format: "%.2f", cost / Double(n) * 1000)) ms per fotogramma") }
+    }
+}
+
+/// CS_FILM=cartella [CS_FILM_WORLD=opal]: i cinque stati uno accanto all'altro, 9 secondi a 60 fotogrammi, da montare con ffmpeg.
+@MainActor func renderFilm(to dir: String) {
+    let w = World(rawValue: ProcessInfo.processInfo.environment["CS_FILM_WORLD"] ?? "") ?? .globe
+    let states: [SState?] = [.working, .waiting, .done, .error, nil], hands = states.map { _ in Stagehand() }
+    var t = 1000.0
+    func step(_ on: Bool) -> [Actor] {
+        t += 1.0 / 60
+        return zip(states, hands).map { s, h in h.actor(w, on ? s : (s == .working ? nil : .working), "demo", t: t, look: false) }
+    }
+    for _ in 0..<30 { _ = step(false) }
+    for f in 0..<540 {
+        let actors = step(f > 30)
+        let row = HStack(spacing: 26) { ForEach(actors.indices, id: \.self) { Figure(actor: actors[$0], t: t, size: 45).shadow(color: .black.opacity(0.46), radius: 9, y: 4.5) } }
+            .padding(.horizontal, 34).padding(.vertical, 38).background(Color(white: 0.72))
+        let r = ImageRenderer(content: row); r.scale = 3
+        if let cg = r.cgImage, let png = NSBitmapImageRep(cgImage: cg).representation(using: .png, properties: [:]) {
+            try? png.write(to: URL(fileURLWithPath: String(format: "%@/%04d.png", dir, f)))
+        }
     }
 }

@@ -171,7 +171,7 @@ final class BallSim: Sim {
             if b.p.y < b.r, b.v.y < 0 { b.p.y = b.r; hit(&b, P2(0, 1), -b.v.y); b.v.y *= -0.6 }
             // il cursore è solido
             if let m = mouse {
-                let d = b.p - m, len = length(d), reach = b.r + 13
+                let d = b.p - m, len = length(d), reach = b.r + Float(L.core / 2)
                 if len < reach, len > 0.01 {
                     let n = d / len, rel = dot(b.v - mouseV, n)
                     b.p = m + n * reach

@@ -1,7 +1,6 @@
 // Materia: un'unica massa dipinta, disegnata dalla scheda grafica, che si rimodella in un oggetto per stato.
 // Le forme sono campi di distanza (SDF): mescolando due distanze un oggetto si scioglie nell'altro.
 import AppKit
-import Metal
 import simd
 
 final class Matter {
@@ -19,91 +18,30 @@ final class Matter {
         [RGB(226, 20, 58), RGB(255, 96, 62), RGB(206, 22, 128), RGB(255, 196, 160)],
         [RGB(132, 132, 146), RGB(178, 178, 192), RGB(92, 92, 108), RGB(214, 214, 224)]]
 
-    private let device = MTLCreateSystemDefaultDevice()
-    private lazy var queue = device?.makeCommandQueue()
-    private lazy var pipe: MTLRenderPipelineState? = {
-        guard let device else { return nil }
-        do {
-            let lib = try device.makeLibrary(source: matterShader, options: nil)
-            let d = MTLRenderPipelineDescriptor()
-            d.vertexFunction = lib.makeFunction(name: "matterVertex")
-            d.fragmentFunction = lib.makeFunction(name: "matterFragment")
-            d.colorAttachments[0].pixelFormat = .bgra8Unorm
-            return try device.makeRenderPipelineState(descriptor: d)
-        } catch { NSLog("Claude Sessions, materia: \(error)"); return nil }
-    }()
-    private var targets: [Int: (tex: MTLTexture, buf: MTLBuffer, row: Int)] = [:]
-
+    private let easel = Easel("matterFragment", matterShader)
     /// Prepara lo shader prima che serva: compilarlo richiede un attimo.
-    func warmUp() { _ = pipe }
-
-    private func target(_ n: Int) -> (tex: MTLTexture, buf: MTLBuffer, row: Int)? {
-        if let t = targets[n] { return t }
-        let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: n, height: n, mipmapped: false)
-        d.usage = .renderTarget; d.storageMode = .private
-        let row = (n * 4 + 255) / 256 * 256
-        guard let tex = device?.makeTexture(descriptor: d), let buf = device?.makeBuffer(length: row * n, options: .storageModeShared) else { return nil }
-        targets[n] = (tex, buf, row)
-        return targets[n]
-    }
+    func warmUp() { easel.warmUp() }
 
     /// Un fotogramma, a tre pixel per punto. L'immagine è piccola: il disegno sta ben sotto il millisecondo.
     func image(_ a: Actor, side: CGFloat) -> CGImage? {
         let n = min(1024, max(24, Int(side * 3)))
-        guard let pipe, let t = target(n), let cmd = queue?.makeCommandBuffer() else { return nil }
-        let Y = Float(a.yaw.x + a.turn), X = Float(a.pitch.x), Z = Float(a.rot.x)
-        let ry = simd_float3x3([cos(Y), 0, sin(Y)], [0, 1, 0], [-sin(Y), 0, cos(Y)])
-        let rx = simd_float3x3([1, 0, 0], [0, cos(X), -sin(X)], [0, sin(X), cos(X)])
-        let rz = simd_float3x3([cos(Z), sin(Z), 0], [-sin(Z), cos(Z), 0], [0, 0, 1])
-        let m = ry * rx * rz
+        let Z = Float(a.rot.x), r = Easel.turn(yaw: a.yaw.x + a.turn, pitch: a.pitch.x, roll: a.rot.x)
         let pivot: Float = a.state == .waiting ? 0.78 : 0     // la campana oscilla appesa al suo anello
         let k = a.morph, e = k < 0.5 ? 4 * k * k * k : 1 - pow(-2 * k + 2, 3) / 2
         func v(_ c: RGB) -> SIMD4<Float> { [Float(c.r / 255), Float(c.g / 255), Float(c.b / 255), 1] }
-        func col(_ c: SIMD3<Float>) -> SIMD4<Float> { [c.x, c.y, c.z, 0] }
         var u: [SIMD4<Float>] = [
             [Float(n), Float(e), Float(a.from), Float(a.to)],
             [Float(a.x.x) - pivot * sin(Z), -Float(a.y.x) + pivot * (1 - cos(Z)), Float(a.sx.x), Float(a.sy.x)],
             [Float(a.brk.x), Float(a.clap.x), Float(a.flow.truncatingRemainder(dividingBy: 4000)), Float(0.09 * sin(.pi * e))],
             [Float(a.tw.x), 0, 0, 0],
             v(a.paint[0]), v(a.paint[1]), v(a.paint[2]), v(a.paint[3]),
-            col(m.columns.0), col(m.columns.1), col(m.columns.2)]
-        let pass = MTLRenderPassDescriptor()
-        pass.colorAttachments[0].texture = t.tex
-        pass.colorAttachments[0].loadAction = .clear
-        pass.colorAttachments[0].storeAction = .store
-        pass.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
-        guard let r = cmd.makeRenderCommandEncoder(descriptor: pass) else { return nil }
-        r.setRenderPipelineState(pipe)
-        r.setFragmentBytes(&u, length: MemoryLayout<SIMD4<Float>>.stride * u.count, index: 0)
-        r.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
-        r.endEncoding()
-        guard let b = cmd.makeBlitCommandEncoder() else { return nil }
-        b.copy(from: t.tex, sourceSlice: 0, sourceLevel: 0, sourceOrigin: MTLOrigin(), sourceSize: MTLSize(width: n, height: n, depth: 1),
-               to: t.buf, destinationOffset: 0, destinationBytesPerRow: t.row, destinationBytesPerImage: t.row * n)
-        b.endEncoding()
-        cmd.commit(); cmd.waitUntilCompleted()
-        guard let data = CFDataCreate(nil, t.buf.contents().assumingMemoryBound(to: UInt8.self), t.row * n),
-              let src = CGDataProvider(data: data), let space = CGColorSpace(name: CGColorSpace.sRGB) else { return nil }
-        return CGImage(width: n, height: n, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: t.row, space: space,
-                       bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue),
-                       provider: src, decode: nil, shouldInterpolate: true, intent: .defaultIntent)
+            r.0, r.1, r.2]
+        return easel.image(n, &u)
     }
 }
 
 private let matterShader = """
-#include <metal_stdlib>
-using namespace metal;
-struct V { float4 pos [[position]]; };
-vertex V matterVertex(uint i [[vertex_id]]) { float2 p = float2(i == 1 ? 3 : -1, i == 2 ? 3 : -1); return { float4(p, 0, 1) }; }
-
 struct M { float K, A, B, brk, clap, puff, tw; };
-static float h3(float3 p) { p = fract(p * .3183 + .1); p *= 17.; return fract(p.x * p.y * p.z * (p.x + p.y + p.z)); }
-static float ns(float3 x) {
-  float3 i = floor(x), f = fract(x); f = f * f * (3. - 2. * f);
-  return mix(mix(mix(h3(i), h3(i + float3(1,0,0)), f.x), mix(h3(i + float3(0,1,0)), h3(i + float3(1,1,0)), f.x), f.y),
-             mix(mix(h3(i + float3(0,0,1)), h3(i + float3(1,0,1)), f.x), mix(h3(i + float3(0,1,1)), h3(i + float3(1,1,1)), f.x), f.y), f.z);
-}
-static float fbm(float3 p) { float a = .5, s = 0.; for (int i = 0; i < 4; i++) { s += a * ns(p); p = p * 2.03 + 7.1; a *= .5; } return s; }
 static float smin(float a, float b, float k) { float h = max(k - abs(a - b), 0.) / k; return min(a, b) - h * h * k * .25; }
 static float box(float3 p, float3 b, float r) { float3 q = abs(p) - b + r; return length(max(q, 0.)) + min(max(q.x, max(q.y, q.z)), 0.) - r; }
 static float2x2 ro(float a) { float c = cos(a), s = sin(a); return float2x2(float2(c, -s), float2(s, c)); }
